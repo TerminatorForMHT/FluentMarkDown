@@ -1,0 +1,97 @@
+# ============================================================
+# .NET / C# / Visual Studio build outputs
+# ============================================================
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+[Bb]uild/
+[Bb]uilds/
+
+# WinAppSDK / MSIX intermediate outputs
+*.pri
+*.resw
+[Pp]ackage/
+BundleArtifacts/
+
+# User-specific files
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.userprefs
+
+# Mono auto-generated
+mono_crash.*
+
+# ============================================================
+# Visual Studio / IDE
+# ============================================================
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+
+# ============================================================
+# NuGet
+# ============================================================
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+*.nupkg
+*.snupkg
+project.lock.json
+project.fragment.lock.json
+artifacts/
+
+# ============================================================
+# Test results
+# ============================================================
+[Tt]est[Rr]esult*/
+*.trx
+*.coverage
+*.coveragexml
+
+# ============================================================
+# Logs & diagnostics
+# ============================================================
+*.log
+logs/
+*.etl
+*.heapdump
+*.dmp
+
+# ============================================================
+# OS files
+# ============================================================
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ============================================================
+# Project-local tooling artifacts (do not commit)
+# ============================================================
+.screenshots/
+.trae-html-share-packages/
+.trae/
+
+# ============================================================
+# Secrets / local config (never commit)
+# ============================================================
+*.pfx
+*.key
+*.p12
+appsettings.*.json
+!appsettings.json
+secrets.json
