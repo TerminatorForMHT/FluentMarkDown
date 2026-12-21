@@ -1,8 +1,8 @@
 ﻿using FluentMarkdown.App.Hosting;
 using FluentMarkdown.App.Theming;
 using FluentMarkdown.Core;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Reactor;
+using Microsoft.UI.Reactor.Animation;
 using Microsoft.UI.Reactor.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -11,26 +11,25 @@ using VirtualKey = Windows.System.VirtualKey;
 
 namespace FluentMarkdown.App;
 
-internal sealed record AiPanelProps(Palette P, Action OnClose);
+internal sealed record AiPanelProps(
+    Palette P,
+    AiSettings Ai,
+    Action<AiSettings> OnAiChanged,
+    Action OnOpenSettings,
+    Action OnClose,
+    Action<FrameworkElement>? OnHostMount = null);
 
 internal sealed record ChatMsg(string Id, bool IsUser, string Text);
 
 /// <summary>
-/// AI 面板：本地流式 stub → 完成后给出替换 / 插入 / 重试；
-/// 替换先走行级 Diff 预览，确认后作为单步撤销写入编辑器。
+/// AI 面板：按设置选择本地演示模型或 OpenAI 兼容云端服务，经 IAiProvider 流式产出 →
+/// 完成后给出替换 / 插入 / 重试；替换先走行级 Diff 预览，确认后作为单步撤销写入编辑器。Esc 可中止生成。
 /// </summary>
 internal sealed class AiPanel : Component<AiPanelProps>
 {
-    private sealed class StreamState
-    {
-        public DispatcherQueueTimer? Timer;
-        public string Remaining = string.Empty;
-        public string MessageId = string.Empty;
-        public string Accumulated = string.Empty;
-        public int Attempt;
-    }
-
-    private readonly StreamState _stream = new();
+    private readonly LocalStubAiProvider _local = new();
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
+    private CancellationTokenSource? _cts;
 
     public override Element Render()
     {
@@ -40,12 +39,58 @@ internal sealed class AiPanel : Component<AiPanelProps>
         var (streaming, setStreaming) = UseState(false);
         var (diff, setDiff) = UseState<IReadOnlyList<DiffLine>?>(null);
         var source = UseRef<(int Start, int End, string Text)>(default);
+        var instruction = UseRef(string.Empty);
 
         UseEffect(
-            () => () => _stream.Timer?.Stop(),
+            () =>
+            {
+                Action onEscape = () => Stop();
+                EditorBridge.Escape += onEscape;
+                return () =>
+                {
+                    EditorBridge.Escape -= onEscape;
+                    _cts?.Cancel();
+                };
+            },
             Array.Empty<object>());
 
-        void Send()
+        void Stop()
+        {
+            try
+            {
+                _cts?.Cancel();
+            }
+            catch
+            {
+                // 已释放的 CTS 忽略即可。
+            }
+        }
+
+        void Begin(string replyId, string sourceText, string prompt)
+        {
+            _ = StreamAsync(replyId, sourceText, prompt, Props.Ai, setMessages, setStreaming);
+        }
+
+        void CycleModel()
+        {
+            var current = Props.Ai;
+            if (current.Provider == AiProviderKind.OpenAiCompatible)
+            {
+                Props.OnAiChanged(current with { Provider = AiProviderKind.Local });
+                return;
+            }
+
+            var cloud = current with { Provider = AiProviderKind.OpenAiCompatible };
+            if (cloud.IsCloudReady)
+            {
+                Props.OnAiChanged(cloud);
+                return;
+            }
+
+            Props.OnOpenSettings();
+        }
+
+        void Send(string? preset = null)
         {
             if (streaming)
             {
@@ -62,18 +107,21 @@ internal sealed class AiPanel : Component<AiPanelProps>
 
             source.Current = (start, end, selected);
 
-            var prompt = input.Trim();
-            var replyId = Guid.NewGuid().ToString("N");
+            var prompt = (preset ?? input).Trim();
+            if (prompt.Length == 0)
+            {
+                prompt = "帮我改写这段内容";
+            }
 
-            var user = new ChatMsg(
-                Guid.NewGuid().ToString("N"),
-                true,
-                prompt.Length == 0 ? "帮我改写这段内容" : prompt);
+            instruction.Current = prompt;
+
+            var replyId = Guid.NewGuid().ToString("N");
+            var user = new ChatMsg(Guid.NewGuid().ToString("N"), true, prompt);
 
             setMessages(list => [.. list, user, new ChatMsg(replyId, false, string.Empty)]);
             setInput(string.Empty);
             setDiff(null);
-            BeginStream(replyId, Compose(selected, 1), 1, setMessages, setStreaming);
+            Begin(replyId, selected, prompt);
         }
 
         void Retry()
@@ -89,6 +137,12 @@ internal sealed class AiPanel : Component<AiPanelProps>
                 return;
             }
 
+            var prompt = messages.LastOrDefault(item => item.IsUser)?.Text ?? instruction.Current;
+            if (prompt.Length == 0)
+            {
+                prompt = "帮我改写这段内容";
+            }
+
             var replyId = Guid.NewGuid().ToString("N");
             setDiff(null);
             setMessages(list =>
@@ -99,7 +153,7 @@ internal sealed class AiPanel : Component<AiPanelProps>
                 return copy;
             });
 
-            BeginStream(replyId, Compose(source.Current.Text, 2), 2, setMessages, setStreaming);
+            Begin(replyId, source.Current.Text, prompt);
         }
 
         void Apply()
@@ -118,7 +172,7 @@ internal sealed class AiPanel : Component<AiPanelProps>
             columns: [GridSize.Star()],
             rows: [GridSize.Auto, GridSize.Star(), GridSize.Auto, GridSize.Auto],
             ContextChip(p).Grid(row: 0),
-            ScrollView(Conversation(messages, p, streaming))
+            ScrollView(Conversation(messages, p, streaming, Send))
                 .Margin(left: 0, top: 12, right: 0, bottom: 8)
                 .Grid(row: 1),
             diff is not null
@@ -146,71 +200,111 @@ internal sealed class AiPanel : Component<AiPanelProps>
                         var reply = LastAssistant(messages);
                         if (reply is not null)
                         {
-                            var (start, end, _) = EditorBridge.GetSelection();
-                            EditorBridge.ReplaceRange(end, end, reply.Text.Length > 0 ? reply.Text : string.Empty);
+                            EditorBridge.ReplaceRange(source.Current.End, source.Current.End, reply.Text);
                         }
                     },
                     Retry).Grid(row: 2),
-            InputRow(p, input, setInput, Send, streaming).Grid(row: 3));
+            InputRow(p, input, setInput, () => Send(), Stop, streaming).Grid(row: 3));
 
         return Prim.CardSurface(
-            Grid(
-                columns: [GridSize.Star()],
-                rows: [GridSize.Auto, GridSize.Star()],
-                Header(p, Props.OnClose).Grid(row: 0),
-                body.Padding(left: 14, top: 10, right: 14, bottom: 12).Grid(row: 1)),
-            p,
-            p.Panel);
+                Grid(
+                    columns: [GridSize.Star()],
+                    rows: [GridSize.Auto, GridSize.Star()],
+                    Header(p, Props.Ai, CycleModel, Props.OnClose).Grid(row: 0),
+                    body.Padding(left: 14, top: 10, right: 14, bottom: 12).Grid(row: 1)),
+                p,
+                p.Panel)
+            .OnMount(fe =>
+            {
+                if (fe is FrameworkElement host)
+                {
+                    Props.OnHostMount?.Invoke(host);
+                }
+            });
     }
 
-    private void BeginStream(
+    private IAiProvider? ResolveProvider(AiSettings settings)
+    {
+        if (settings.Provider != AiProviderKind.OpenAiCompatible)
+        {
+            return _local;
+        }
+
+        return settings.IsCloudReady ? new OpenAiCompatibleProvider(settings, Http) : null;
+    }
+
+    private static string DescribeError(Exception exception)
+    {
+        var message = exception.Message;
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            message = exception.GetType().Name;
+        }
+
+        message = message.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return message.Length <= 180 ? message : message[..180] + "…";
+    }
+
+    private async Task StreamAsync(
         string messageId,
-        string full,
-        int attempt,
+        string sourceText,
+        string prompt,
+        AiSettings settings,
         Action<Func<List<ChatMsg>, List<ChatMsg>>> setMessages,
         Action<bool> setStreaming)
     {
-        _stream.Timer?.Stop();
-        _stream.MessageId = messageId;
-        _stream.Remaining = full;
-        _stream.Accumulated = string.Empty;
-        _stream.Attempt = attempt;
-
-        var queue = DispatcherQueue.GetForCurrentThread();
-        var timer = queue?.CreateTimer();
-        if (timer is null)
-        {
-            setMessages(list => list.Select(item =>
-                item.Id == messageId ? item with { Text = full } : item).ToList());
-            setStreaming(false);
-            return;
-        }
+        _cts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _cts = cts;
 
         setStreaming(true);
-        _stream.Timer = timer;
-        timer.Interval = TimeSpan.FromMilliseconds(24);
-        timer.IsRepeating = true;
-
-        timer.Tick += (_, _) =>
+        try
         {
-            if (_stream.Remaining.Length == 0)
+            var provider = ResolveProvider(settings);
+            if (provider is null)
             {
-                timer.Stop();
-                setStreaming(false);
+                setMessages(list => list.Select(item =>
+                    item.Id == messageId
+                        ? item with { Text = "云端模型配置尚不完整：请在设置中填写服务地址与模型名称（以及需要的 API Key）后再试。" }
+                        : item).ToList());
                 return;
             }
 
-            var take = Math.Min(2, _stream.Remaining.Length);
-            var chunk = _stream.Remaining[..take];
-            _stream.Remaining = _stream.Remaining[take..];
-            _stream.Accumulated += chunk;
-
-            var id = _stream.MessageId;
+            await foreach (var chunk in provider.RewriteAsync(sourceText, prompt, cts.Token))
+            {
+                var piece = chunk;
+                setMessages(list => list.Select(item =>
+                    item.Id == messageId ? item with { Text = item.Text + piece } : item).ToList());
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 用户中止：保留已生成的文本。
+        }
+        catch (Exception ex)
+        {
+            // 提供方失败时不崩溃：把原因写进回复，保留已生成的部分。
+            var reason = DescribeError(ex);
             setMessages(list => list.Select(item =>
-                item.Id == id ? item with { Text = item.Text + chunk } : item).ToList());
-        };
+                item.Id == messageId
+                    ? item with
+                    {
+                        Text = item.Text.Length == 0
+                            ? $"（生成失败：{reason}）"
+                            : $"{item.Text}\n\n（已中断：{reason}）",
+                    }
+                    : item).ToList());
+        }
+        finally
+        {
+            if (ReferenceEquals(_cts, cts))
+            {
+                _cts = null;
+            }
 
-        timer.Start();
+            cts.Dispose();
+            setStreaming(false);
+        }
     }
 
     private static ChatMsg? LastAssistant(IReadOnlyList<ChatMsg> messages)
@@ -226,44 +320,21 @@ internal sealed class AiPanel : Component<AiPanelProps>
         return null;
     }
 
-    private static string Compose(string source, int attempt)
+    private static List<string> Suggestions => ["润色这一段", "让它更简洁", "扩写并补充细节"];
+
+    /// <summary>悬停底色：比控件常驻底色高一档，浅色用分隔线色、深色用强面板色。</summary>
+    private static string HoverFill(Palette p) => p.IsDark ? p.PanelStrong : p.Divider;
+
+    private static Element Header(Palette p, AiSettings ai, Action cycleModel, Action onClose)
     {
-        var cleaned = source
-            .Replace("其实", string.Empty)
-            .Replace("非常", string.Empty)
-            .Replace("真的", string.Empty)
-            .Replace("比较", string.Empty);
+        var cloudUnready = ai.Provider == AiProviderKind.OpenAiCompatible && !ai.IsCloudReady;
 
-        var lines = cleaned
-            .Replace("\r\n", "\n")
-            .Split('\n')
-            .Where(line => line.Trim().Length > 0)
-            .Take(6)
-            .ToArray();
-
-        var core = string.Join("\n", lines);
-        if (core.Length > 640)
-        {
-            core = core[..640] + "…";
-        }
-
-        if (core.Length == 0)
-        {
-            core = "（当前段落为空，先写下第一句判断。）";
-        }
-
-        return attempt % 2 == 1
-            ? $"我把这一段收紧了语序，删掉程度副词，并把结论提前：\n\n{core}\n\n保留原来的信息密度，只让句子更短。"
-            : $"换一种更克制的写法：\n\n{core}\n\n界面与文字都应该后退一步，让判断本身站到前面。";
-    }
-
-    private static Element Header(Palette p, Action onClose) =>
-        VStack(0,
+        return VStack(0,
             Grid(
                     columns: [GridSize.Auto, GridSize.Star(), GridSize.Auto],
                     rows: [GridSize.Auto],
                     HStack(7,
-                            Prim.GlyphIcon("\uE99A", p, 13, p.Accent),
+                            Prim.GlyphIcon(Glyphs.Ai, p, 13, p.Accent),
                             TextBlock("AI 助手")
                                 .FontFamily(Fonts.Text)
                                 .FontSize(13)
@@ -271,25 +342,33 @@ internal sealed class AiPanel : Component<AiPanelProps>
                                 .Foreground(p.TextPrimary)
                                 .VCenter())
                         .Grid(column: 0),
-                    Border(TextBlock("本地模型")
+                    Border(TextBlock(ai.DisplayName)
                             .FontFamily(Fonts.Text)
                             .FontSize(10)
-                            .Foreground(p.TextTertiary)
+                            .Foreground(cloudUnready ? p.Warning : p.TextTertiary)
                             .VCenter())
-                        .CornerRadius(4)
+                        .CornerRadius(Metrics.Radius)
                         .Background(p.Hover)
+                        .Interactive(hoverFill: HoverFill(p), pressedScale: 0.94f)
                         .Padding(left: 6, top: 2, right: 6, bottom: 2)
                         .HAlign(HorizontalAlignment.Left)
                         .Margin(left: 8, top: 0, right: 0, bottom: 0)
+                        .ToolTip(cloudUnready ? "云端模型未配置，点击打开设置" : "点击切换 AI 模型")
+                        .Clickable(cycleModel)
+                        .AutomationName($"切换 AI 模型，当前{ai.DisplayName}")
                         .Grid(column: 1),
                     Border(Prim.GlyphIcon(Glyphs.Close, p, 11))
                         .Size(24, 24)
-                        .CornerRadius(5)
+                        .CornerRadius(Metrics.Radius)
                         .Background(p.Clear)
+                        .Interactive(hoverFill: p.Hover, pressedScale: 0.92f)
+                        .ToolTip("关闭 AI 面板")
                         .Clickable(onClose)
+                        .AutomationName("关闭 AI 面板")
                         .Grid(column: 2))
                 .Padding(left: 14, top: 12, right: 10, bottom: 10),
             Prim.Divider(p, 14));
+    }
 
     private static Element ContextChip(Palette p) =>
         Border(HStack(6,
@@ -299,16 +378,27 @@ internal sealed class AiPanel : Component<AiPanelProps>
                     .FontSize(10.5)
                     .Foreground(p.TextSecondary)
                     .VCenter()))
-            .CornerRadius(5)
+            .CornerRadius(Metrics.Radius)
             .Background(p.Hover)
             .Padding(left: 8, top: 4, right: 8, bottom: 4)
             .HAlign(HorizontalAlignment.Left);
 
-    private static Element Conversation(IReadOnlyList<ChatMsg> messages, Palette p, bool streaming)
+    private static Element Conversation(
+        IReadOnlyList<ChatMsg> messages,
+        Palette p,
+        bool streaming,
+        Action<string> sendPreset)
     {
         if (messages.Count == 0)
         {
-            return VStack(6,
+            var chips = new List<Element>();
+            foreach (var suggestion in Suggestions)
+            {
+                var prompt = suggestion;
+                chips.Add(Chip(prompt, p, false, () => sendPreset(prompt)));
+            }
+
+            return VStack(10,
                 TextBlock("选中一段文字，然后告诉我怎么改。")
                     .FontFamily(Fonts.Text)
                     .FontSize(12.5)
@@ -320,7 +410,8 @@ internal sealed class AiPanel : Component<AiPanelProps>
                     .FontSize(11.5)
                     .LineHeight(20)
                     .TextWrapping(TextWrapping.WrapWholeWords)
-                    .Foreground(p.TextTertiary));
+                    .Foreground(p.TextTertiary),
+                HStack(6, chips.ToArray()));
         }
 
         var items = new List<Element>();
@@ -338,17 +429,20 @@ internal sealed class AiPanel : Component<AiPanelProps>
                         .LineHeight(20)
                         .TextWrapping(TextWrapping.WrapWholeWords)
                         .Foreground(p.TextPrimary))
-                    .CornerRadius(8)
+                    .CornerRadius(Metrics.Radius)
                     .Background(p.Hover)
                     .Padding(left: 10, top: 8, right: 10, bottom: 8)
-                    .HAlign(HorizontalAlignment.Right));
+                    .HAlign(HorizontalAlignment.Right)
+                    .WithKey(message.Id)
+                    .OverlayMotion(Edge.Bottom, 200));
                 continue;
             }
 
             var text = message.Text;
             if (isLast && streaming)
             {
-                text += "▍";
+                // 生成中占位：还没有任何文本时显示三点，否则在末尾跟一个光标。
+                text = text.Length == 0 ? "· · ·" : text + "▍";
             }
 
             items.Add(TextBlock(text)
@@ -357,7 +451,9 @@ internal sealed class AiPanel : Component<AiPanelProps>
                 .LineHeight(21)
                 .TextWrapping(TextWrapping.WrapWholeWords)
                 .Foreground(p.TextSecondary)
-                .HAlign(HorizontalAlignment.Left));
+                .HAlign(HorizontalAlignment.Left)
+                .WithKey(message.Id)
+                .OverlayMotion(Edge.Bottom, 200));
         }
 
         return VStack(14, items.ToArray());
@@ -380,7 +476,8 @@ internal sealed class AiPanel : Component<AiPanelProps>
         return HStack(6,
             Chip("替换原文", p, true, onReplace),
             Chip("插入", p, false, onInsert),
-            Chip("重试", p, false, onRetry));
+            Chip("重试", p, false, onRetry))
+            .PopMotion(160);
     }
 
     private static Element Chip(string label, Palette p, bool primary, Action onClick) =>
@@ -389,10 +486,12 @@ internal sealed class AiPanel : Component<AiPanelProps>
                 .FontSize(10.5)
                 .Foreground(primary ? p.Accent : p.TextSecondary)
                 .Center())
-            .CornerRadius(5)
+            .CornerRadius(Metrics.Radius)
             .Background(primary ? p.AccentSoft : p.Hover)
+            .Interactive(hoverFill: primary ? p.Selection : HoverFill(p), pressedScale: 0.95f)
             .Padding(left: 8, top: 4, right: 8, bottom: 4)
-            .Clickable(onClick);
+            .Clickable(onClick)
+            .AutomationName(label);
 
     private static Element DiffPreview(
         IReadOnlyList<DiffLine> diff,
@@ -439,13 +538,14 @@ internal sealed class AiPanel : Component<AiPanelProps>
                 Border(
                         ScrollView(VStack(0, rows.ToArray()))
                             .MaxHeight(150))
-                    .CornerRadius(6)
+                    .CornerRadius(Metrics.Radius)
                     .Background(p.PanelStrong)
                     .WithBorder(p.Hairline, 1)
                     .Padding(4),
                 HStack(6,
                     Chip("应用改写", p, true, onApply),
-                    Chip("取消", p, false, onCancel)));
+                    Chip("取消", p, false, onCancel)))
+            .PopMotion(160);
     }
 
     private static Element InputRow(
@@ -453,6 +553,7 @@ internal sealed class AiPanel : Component<AiPanelProps>
         string input,
         Action<string> setInput,
         Action send,
+        Action stop,
         bool streaming) =>
         Border(Grid(
                 columns: [GridSize.Star(), GridSize.Auto],
@@ -473,17 +574,25 @@ internal sealed class AiPanel : Component<AiPanelProps>
                             send();
                             args.Handled = true;
                         }
+                        else if (args.Key == VirtualKey.Escape && streaming)
+                        {
+                            stop();
+                            args.Handled = true;
+                        }
                     })
                     .Grid(column: 0),
-                Border(Prim.GlyphIcon(Glyphs.Send, p, 11, p.IsDark ? "#0B1A24" : "#FFFFFF"))
+                Border(Prim.GlyphIcon(streaming ? Glyphs.Close : Glyphs.Send, p, 11, p.IsDark ? "#0B1A24" : "#FFFFFF"))
                     .Size(26, 26)
-                    .CornerRadius(6)
+                    .CornerRadius(Metrics.Radius)
                     .Background(streaming ? p.Hover : p.Accent)
+                    .Interactive(pressedScale: 0.9f)
+                    .ToolTip(streaming ? "中止生成" : "发送")
                     .Margin(left: 8, top: 0, right: 0, bottom: 0)
                     .VAlign(VerticalAlignment.Center)
-                    .Clickable(send)
+                    .Clickable(streaming ? stop : send)
+                    .AutomationName(streaming ? "中止生成" : "发送")
                     .Grid(column: 1)))
-            .CornerRadius(8)
+            .CornerRadius(Metrics.Radius)
             .Background(p.PanelStrong)
             .WithBorder(p.Hairline, 1)
             .Padding(6);

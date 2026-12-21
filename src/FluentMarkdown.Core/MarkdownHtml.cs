@@ -11,5 +11,5 @@ public static class MarkdownHtml
         .Build();
 
     public static string ToBody(string markdown) =>
-        Markdown.ToHtml(markdown ?? string.Empty, Pipeline);
+        MarkdownCallouts.Apply(Markdown.ToHtml(markdown ?? string.Empty, Pipeline));
 }

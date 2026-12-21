@@ -9,20 +9,26 @@ namespace FluentMarkdown.App;
 using FluentMarkdown.App.Hosting;
 using FluentMarkdown.App.Theming;
 
-internal sealed record FormatBarProps(Palette P, Action OnOpenAi);
+internal sealed record FormatBarProps(Palette P, bool ShowAi, Action OnOpenAi);
 
-/// <summary>选中文字后浮出的迷你格式条，位置跟随选区；不改动选区即可再次操作。</summary>
+/// <summary>选中文字后浮出的迷你格式条，位置跟随选区；不改动选区即可再次操作。
+/// 同时负责绘制光标行左侧 2 px 强调竖条（离开或滚出视口即消失）。</summary>
 internal sealed class FormatBarLayer : Component<FormatBarProps>
 {
     public override Element Render()
     {
         var p = Props.P;
         var (info, update) = UseReducer<SelectionInfo>(default);
+        var (caret, setCaret) = UseReducer<CaretLineInfo>(default);
 
         UseEffect(
             () =>
             {
-                Action onSelection = () => update(_ => EditorBridge.Selection);
+                Action onSelection = () =>
+                {
+                    update(_ => EditorBridge.Selection);
+                    setCaret(_ => EditorBridge.CaretLine);
+                };
                 Action onEscape = () => update(_ => default);
 
                 EditorBridge.SelectionSettled += onSelection;
@@ -36,35 +42,78 @@ internal sealed class FormatBarLayer : Component<FormatBarProps>
             },
             Array.Empty<object>());
 
-        if (!info.HasSelection)
+        if (!info.HasSelection && !caret.Visible)
         {
             return Empty();
         }
 
-        const double barWidth = 316;
+        var layers = new List<Element>();
+
+        if (caret.Visible)
+        {
+            layers.Add(Border(Empty())
+                .Width(2)
+                .Height(Math.Max(16, caret.Height - 4))
+                .CornerRadius(1)
+                .Background(p.Accent)
+                .HAlign(HorizontalAlignment.Left)
+                .VAlign(VerticalAlignment.Top)
+                .Margin(left: 1, top: Math.Max(0, caret.Top + 2))
+                .Grid(row: 0, column: 0));
+        }
+
+        if (info.HasSelection)
+        {
+            layers.Add(FormatBar(info, p));
+        }
+
+        // 外层铺满编辑内容列（与 RichEditBox 处在同一单元格），坐标系与 RichEditBox 客户区一致。
+        return Grid(
+                columns: [GridSize.Star()],
+                rows: [GridSize.Star()],
+                layers.ToArray())
+            .HAlign(HorizontalAlignment.Stretch)
+            .VAlign(VerticalAlignment.Stretch);
+    }
+
+    private Element FormatBar(SelectionInfo info, Palette p)
+    {
+        // 隐藏 AI 改写时工具条更窄，位置估算同步收窄。
+        var barWidth = Props.ShowAi ? 316 : 264;
         const double barHeight = 32;
 
-        // 纵向固定在卡片顶部留白内，横向跟随选区中心，避免遮住正文首行。
+        // 位于选区上方 8px；上方空间不足时尽量贴近顶部，底部不越出可视区。
         var left = Math.Clamp(info.CenterX - (barWidth / 2), 8, Math.Max(8, info.EditorWidth - barWidth - 8));
+        var top = Math.Clamp(info.Top - barHeight - 8, 4, Math.Max(4, info.EditorHeight - barHeight - 8));
 
-        return Border(HStack(2,
-                Action("B", p, () => EditorBridge.ToggleWrap("**", "**"), bold: true),
-                Action("I", p, () => EditorBridge.ToggleWrap("_", "_"), italic: true),
-                Action("S", p, () => EditorBridge.ToggleWrap("~~", "~~"), strike: true),
-                Rule(p),
-                Action("代码", p, () => EditorBridge.ToggleWrap("`", "`")),
-                Action("链接", p, EditorBridge.InsertLink),
-                Action("引用", p, EditorBridge.ToggleQuote),
-                Rule(p),
-                AiAction(p, Props.OnOpenAi)))
+        var actions = new List<Element>
+        {
+            Action("B", p, () => EditorBridge.ToggleWrap("**", "**"), bold: true, automationName: "加粗"),
+            Action("I", p, () => EditorBridge.ToggleWrap("_", "_"), italic: true, automationName: "斜体"),
+            Action("S", p, () => EditorBridge.ToggleWrap("~~", "~~"), strike: true, automationName: "删除线"),
+            Rule(p),
+            Action("代码", p, () => EditorBridge.ToggleWrap("`", "`"), automationName: "行内代码"),
+            Action("链接", p, EditorBridge.InsertLink, automationName: "插入链接"),
+            Action("引用", p, EditorBridge.ToggleQuote, automationName: "引用块"),
+        };
+
+        if (Props.ShowAi)
+        {
+            actions.Add(Rule(p));
+            actions.Add(AiAction(p, Props.OnOpenAi));
+        }
+
+        return Border(HStack(2, actions.ToArray()))
             .Height(barHeight)
-            .CornerRadius(8)
+            .CornerRadius(Metrics.Radius)
             .Background(Theme.Ref("AcrylicBackgroundFillColorDefaultBrush"))
             .WithBorder(p.StrongStroke, 1)
             .Padding(left: 4, top: 3, right: 4, bottom: 3)
             .HAlign(HorizontalAlignment.Left)
             .VAlign(VerticalAlignment.Top)
-            .Margin(left: left, top: 2);
+            .Margin(left: left, top: top)
+            .PopMotion(140)
+            .Grid(row: 0, column: 0);
     }
 
     private static Element Action(
@@ -73,7 +122,8 @@ internal sealed class FormatBarLayer : Component<FormatBarProps>
         Action onClick,
         bool bold = false,
         bool italic = false,
-        bool strike = false)
+        bool strike = false,
+        string? automationName = null)
     {
         var text = TextBlock(label)
             .FontFamily(Fonts.Text)
@@ -99,25 +149,29 @@ internal sealed class FormatBarLayer : Component<FormatBarProps>
         return Border(text)
             .Height(30)
             .MinWidth(26)
-            .CornerRadius(5)
+            .CornerRadius(Metrics.Radius)
             .Background(p.Clear)
+            .Interactive(hoverFill: p.Hover)
             .Padding(left: 6, top: 0, right: 6, bottom: 0)
-            .Clickable(onClick);
+            .Clickable(onClick)
+            .AutomationName(automationName ?? label);
     }
 
     private static Element AiAction(Palette p, Action onOpenAi) =>
         Border(HStack(4,
-                Prim.GlyphIcon("\uE99A", p, 10, p.Accent),
+                Prim.GlyphIcon(Glyphs.Ai, p, 10, p.Accent),
                 TextBlock("AI")
                     .FontFamily(Fonts.Text)
                     .FontSize(10.5)
                     .Foreground(p.Accent)
                     .VCenter()))
             .Height(30)
-            .CornerRadius(5)
+            .CornerRadius(Metrics.Radius)
             .Background(p.AccentSoft)
+            .Interactive(hoverFill: p.Selection, pressedScale: 0.94f)
             .Padding(left: 7, top: 0, right: 8, bottom: 0)
-            .Clickable(onOpenAi);
+            .Clickable(onOpenAi)
+            .AutomationName("用 AI 改写");
 
     private static Element Rule(Palette p) =>
         Border(Empty())

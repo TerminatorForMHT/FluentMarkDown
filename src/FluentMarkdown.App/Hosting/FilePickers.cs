@@ -30,11 +30,39 @@ internal static class FilePickers
         return file?.Path;
     }
 
-    public static async Task<string?> PickSaveAsync(string suggestedName)
+    public static async Task<string?> PickFolderAsync()
     {
         if (Host is null)
         {
             return null;
+        }
+
+        var picker = new FolderPicker
+        {
+            SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
+        };
+
+        picker.FileTypeFilter.Add("*");
+
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(Host));
+
+        var folder = await picker.PickSingleFolderAsync();
+        return folder?.Path;
+    }
+
+    public static Task<string?> PickSaveAsync(string suggestedName) =>
+        PickSaveAsync(suggestedName, "Markdown 文档", ".md");
+
+    public static async Task<string?> PickSaveAsync(string suggestedName, string description, string extension)
+    {
+        if (Host is null)
+        {
+            return null;
+        }
+
+        if (!extension.StartsWith('.'))
+        {
+            extension = "." + extension;
         }
 
         var picker = new FileSavePicker
@@ -43,7 +71,7 @@ internal static class FilePickers
             SuggestedFileName = Path.GetFileNameWithoutExtension(suggestedName),
         };
 
-        picker.FileTypeChoices.Add("Markdown 文档", new List<string> { ".md" });
+        picker.FileTypeChoices.Add(description, new List<string> { extension });
 
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(Host));
 

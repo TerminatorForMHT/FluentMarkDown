@@ -18,4 +18,8 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\FluentMarkdown.Core\FluentMarkdown.Core.csproj" />
+  </ItemGroup>
+
 </Project>

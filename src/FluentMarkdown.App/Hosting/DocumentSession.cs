@@ -19,6 +19,18 @@ internal sealed class DocumentTab
 
     public DateTime? SavedAt { get; set; }
 
+    /// <summary>上次与磁盘同步时文件的最后写入时间（UTC），用于检测外部修改。</summary>
+    public DateTime? DiskStamp { get; set; }
+
+    /// <summary>文件在外部被修改过；暂停自动保存，等待用户选择重新加载或保留自己的版本。</summary>
+    public bool ExternalChanged { get; set; }
+
+    /// <summary>光标在文档中的字符偏移，用于会话恢复。</summary>
+    public int Caret { get; set; }
+
+    /// <summary>编辑区纵向滚动比例（0=顶部，1=底部），用于会话恢复。</summary>
+    public double Scroll { get; set; }
+
     public List<string> UndoStack { get; } = [];
 
     public List<string> RedoStack { get; } = [];
@@ -49,6 +61,12 @@ internal static class DocumentSession
 
     public static string ActiveText => Active.Text;
 
+    /// <summary>当前工作区根目录；为空表示未打开工作区。</summary>
+    public static string? WorkspacePath { get; private set; }
+
+    /// <summary>工作区扫描结果（目录与 Markdown 文件，按树顺序展开）。</summary>
+    public static IReadOnlyList<WorkspaceEntry> WorkspaceEntries { get; private set; } = [];
+
     public static void Initialize()
     {
         if (_initialized)
@@ -57,6 +75,17 @@ internal static class DocumentSession
         }
 
         _initialized = true;
+
+        var workspace = SessionStore.Load().WorkspacePath;
+        if (!string.IsNullOrEmpty(workspace) && Directory.Exists(workspace))
+        {
+            ApplyWorkspace(workspace, persist: false);
+        }
+
+        if (RestoreSession())
+        {
+            return;
+        }
 
         var tab = new DocumentTab
         {
@@ -67,6 +96,194 @@ internal static class DocumentSession
         tab.Text = tab.SavedText = DocumentDefaults.Sample;
         TabsInternal.Add(tab);
         Active = tab;
+    }
+
+    /// <summary>从上次会话快照恢复标签；没有任何可用文件时返回 false。</summary>
+    private static bool RestoreSession()
+    {
+        var state = SessionStore.Load();
+        foreach (var saved in state.Tabs)
+        {
+            if (string.IsNullOrEmpty(saved.Path) || !File.Exists(saved.Path))
+            {
+                continue;
+            }
+
+            try
+            {
+                var (text, bom) = MarkdownFile.Read(saved.Path);
+                var tab = new DocumentTab
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    Title = saved.Title,
+                    Path = saved.Path,
+                    HadBom = bom,
+                    Caret = saved.Caret,
+                    Scroll = Math.Clamp(saved.Scroll, 0.0, 1.0),
+                    DiskStamp = File.GetLastWriteTimeUtc(saved.Path),
+                };
+
+                tab.Text = tab.SavedText = text;
+                TabsInternal.Add(tab);
+            }
+            catch
+            {
+                // 单个文件读不出来就跳过，不影响其它标签恢复。
+            }
+        }
+
+        if (TabsInternal.Count == 0)
+        {
+            return false;
+        }
+
+        Active = TabsInternal[Math.Clamp(state.ActiveIndex, 0, TabsInternal.Count - 1)];
+        return true;
+    }
+
+    /// <summary>把当前标签与光标写回会话快照。</summary>
+    private static void Persist()
+    {
+        var tabs = new List<SessionTabState>();
+        var activeIndex = 0;
+
+        foreach (var tab in TabsInternal)
+        {
+            if (string.IsNullOrEmpty(tab.Path))
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(tab, Active))
+            {
+                activeIndex = tabs.Count;
+            }
+
+            tabs.Add(new SessionTabState
+            {
+                Path = tab.Path,
+                Title = tab.Title,
+                Caret = tab.Caret,
+                Scroll = tab.Scroll,
+            });
+        }
+
+        SessionStore.UpdateTabs(tabs, activeIndex);
+    }
+
+    /// <summary>记录光标位置（只改内存，由会话持久化带上）。</summary>
+    public static void UpdateCaret(int caret)
+    {
+        if (Active is not null)
+        {
+            Active.Caret = Math.Max(0, caret);
+        }
+    }
+
+    /// <summary>记录编辑区滚动比例（只改内存，由会话持久化带上）。</summary>
+    public static void UpdateScroll(double ratio)
+    {
+        if (Active is null)
+        {
+            return;
+        }
+
+        ratio = Math.Clamp(ratio, 0.0, 1.0);
+        if (Math.Abs(Active.Scroll - ratio) < 0.0005)
+        {
+            return;
+        }
+
+        Active.Scroll = ratio;
+        Persist();
+    }
+
+    /// <summary>窗口回到前台时检测磁盘上的外部修改：发现则暂停自动保存并提示用户选择。</summary>
+    public static void CheckExternalChanges()
+    {
+        var changed = false;
+        foreach (var tab in TabsInternal)
+        {
+            if (string.IsNullOrEmpty(tab.Path) || tab.ExternalChanged)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (!File.Exists(tab.Path))
+                {
+                    continue;
+                }
+
+                var stamp = File.GetLastWriteTimeUtc(tab.Path);
+                if (tab.DiskStamp is { } known && stamp != known)
+                {
+                    tab.ExternalChanged = true;
+                    changed = true;
+                }
+            }
+            catch
+            {
+                // 探测失败就当没有变化。
+            }
+        }
+
+        if (changed)
+        {
+            Changed?.Invoke();
+        }
+    }
+
+    /// <summary>放弃本地改动，重新从磁盘加载。</summary>
+    public static void ReloadTab(DocumentTab tab)
+    {
+        if (string.IsNullOrEmpty(tab.Path) || !File.Exists(tab.Path))
+        {
+            return;
+        }
+
+        try
+        {
+            var (text, bom) = MarkdownFile.Read(tab.Path);
+            tab.Text = tab.SavedText = text;
+            tab.HadBom = bom;
+            tab.ExternalChanged = false;
+            tab.DiskStamp = File.GetLastWriteTimeUtc(tab.Path);
+            tab.UndoStack.Clear();
+            tab.RedoStack.Clear();
+
+            if (ReferenceEquals(tab, Active))
+            {
+                EditorBridge.Load(text);
+                PreviewBridge.Update(text);
+            }
+
+            Changed?.Invoke();
+        }
+        catch
+        {
+            // 读盘失败保持现状。
+        }
+    }
+
+    /// <summary>保留自己的版本：清除冲突标记，下一次保存直接覆盖磁盘。</summary>
+    public static void KeepMine(DocumentTab tab)
+    {
+        tab.ExternalChanged = false;
+        try
+        {
+            tab.DiskStamp = !string.IsNullOrEmpty(tab.Path) && File.Exists(tab.Path)
+                ? File.GetLastWriteTimeUtc(tab.Path)
+                : null;
+        }
+        catch
+        {
+            tab.DiskStamp = null;
+        }
+
+        Changed?.Invoke();
+        ScheduleAutoSave();
     }
 
     /// <summary>编辑控件推入新正文；只在 dirty 状态翻转时通知界面。</summary>
@@ -183,6 +400,7 @@ internal static class DocumentSession
         EditorBridge.Load(tab.Text);
         PreviewBridge.Update(tab.Text);
         Changed?.Invoke();
+        Persist();
     }
 
     public static void NewTab()
@@ -201,6 +419,7 @@ internal static class DocumentSession
         EditorBridge.Load(string.Empty);
         PreviewBridge.Update(string.Empty);
         Changed?.Invoke();
+        Persist();
     }
 
     public static void CloseTab(string id)
@@ -236,6 +455,7 @@ internal static class DocumentSession
         }
 
         Changed?.Invoke();
+        Persist();
     }
 
     public static async Task OpenAsync()
@@ -246,6 +466,78 @@ internal static class DocumentSession
             return;
         }
 
+        await OpenPathAsync(path);
+    }
+
+    public static async Task OpenFolderAsync()
+    {
+        var path = await FilePickers.PickFolderAsync();
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        SetWorkspace(path);
+    }
+
+    /// <summary>把文件夹设为工作区并立即扫描其中的 Markdown 文件；拖入文件夹也走这里。</summary>
+    public static void SetWorkspace(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            return;
+        }
+
+        ApplyWorkspace(path, persist: true);
+        Changed?.Invoke();
+    }
+
+    /// <summary>重新扫描当前工作区（外部增删文件后使用）。</summary>
+    public static void RefreshWorkspace()
+    {
+        if (string.IsNullOrEmpty(WorkspacePath) || !Directory.Exists(WorkspacePath))
+        {
+            return;
+        }
+
+        WorkspaceEntries = WorkspaceScanner.Scan(WorkspacePath);
+        Changed?.Invoke();
+    }
+
+    public static void CloseWorkspace()
+    {
+        if (WorkspacePath is null)
+        {
+            return;
+        }
+
+        WorkspacePath = null;
+        WorkspaceEntries = [];
+        SessionStore.UpdateWorkspace(null);
+        Changed?.Invoke();
+    }
+
+    private static void ApplyWorkspace(string path, bool persist)
+    {
+        try
+        {
+            WorkspacePath = Path.GetFullPath(path);
+        }
+        catch
+        {
+            return;
+        }
+
+        WorkspaceEntries = WorkspaceScanner.Scan(WorkspacePath);
+        if (persist)
+        {
+            SessionStore.UpdateWorkspace(WorkspacePath);
+        }
+    }
+
+    /// <summary>按路径打开文件：已打开则激活，否则读入新标签。拖拽打开也走这里。</summary>
+    public static async Task OpenPathAsync(string path)
+    {
         var existing = TabsInternal.FirstOrDefault(
             item => string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
@@ -264,6 +556,7 @@ internal static class DocumentSession
                 Title = Path.GetFileName(path),
                 Path = path,
                 HadBom = bom,
+                DiskStamp = File.GetLastWriteTimeUtc(path),
             };
 
             tab.Text = tab.SavedText = text;
@@ -273,6 +566,7 @@ internal static class DocumentSession
             EditorBridge.Load(text);
             PreviewBridge.Update(text);
             Changed?.Invoke();
+            Persist();
         }
         catch
         {
@@ -288,6 +582,12 @@ internal static class DocumentSession
         if (_saving)
         {
             ScheduleAutoSave();
+            return;
+        }
+
+        // 文件在外部被改过时暂停自动落盘，等待用户决定重新加载还是保留自己的版本。
+        if (!forceDialog && tab.ExternalChanged)
+        {
             return;
         }
 
@@ -323,7 +623,18 @@ internal static class DocumentSession
 
             tab.SavedText = snapshot;
             tab.SavedAt = DateTime.Now;
+            try
+            {
+                tab.DiskStamp = File.Exists(target) ? File.GetLastWriteTimeUtc(target) : null;
+            }
+            catch
+            {
+                tab.DiskStamp = null;
+            }
+
+            tab.ExternalChanged = false;
             Changed?.Invoke();
+            Persist();
         }
         catch
         {

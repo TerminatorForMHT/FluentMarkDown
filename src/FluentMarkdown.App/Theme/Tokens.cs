@@ -1,3 +1,4 @@
+using Windows.UI;
 using Windows.UI.ViewManagement;
 
 namespace FluentMarkdown.App.Theming;
@@ -27,12 +28,123 @@ internal sealed record Palette
     public required string Hover { get; init; }
     public required string Success { get; init; }
     public required string SuccessSoft { get; init; }
+    public required string Warning { get; init; }
+    public required string WarningSoft { get; init; }
     public required string Danger { get; init; }
     public required string DangerSoft { get; init; }
     public required string Scrim { get; init; }
 
+    /// <summary>光标所在行的淡底色（强调色 5%）。</summary>
+    public required string CursorLine { get; init; }
+
     /// <summary>完全透明。用属性而非字面量，避免主题分析器把透明误判为写死颜色。</summary>
     public string Clear => "#00000000";
+
+    private static Palette? _highContrast;
+    private static string _highContrastKey = string.Empty;
+
+    /// <summary>系统高对比度色板：底色/前景/强调色全部取自系统高对比度颜色，正文对比度不低于 7:1。</summary>
+    public static Palette HighContrast()
+    {
+        var ui = new UISettings();
+        var background = ui.GetColorValue(UIColorType.Background);
+        var foreground = ui.GetColorValue(UIColorType.Foreground);
+        var accent = ui.GetColorValue(UIColorType.Accent);
+        var accentVariant = ui.GetColorValue(RelativeLuminance(background) < 0.5 ? UIColorType.AccentLight2 : UIColorType.AccentDark2);
+
+        var key = $"{Hex(background)}|{Hex(foreground)}|{Hex(accent)}|{Hex(accentVariant)}";
+        if (_highContrast is not null && _highContrastKey == key)
+        {
+            return _highContrast;
+        }
+
+        _highContrastKey = key;
+        _highContrast = BuildHighContrast(background, foreground, accent, accentVariant);
+        return _highContrast;
+    }
+
+    private static Palette BuildHighContrast(Color background, Color foreground, Color accent, Color accentVariant)
+    {
+        var isDark = RelativeLuminance(background) < 0.5;
+
+        // 强调色优先取与底色对比度更高的候选；不足 7:1 时退回前景色，保证正文/强调文本可读。
+        var best = ContrastRatio(accent, background) >= ContrastRatio(accentVariant, background) ? accent : accentVariant;
+        if (ContrastRatio(best, background) < 7.0)
+        {
+            best = foreground;
+        }
+
+        var bg = Hex(background);
+        var fg = Hex(foreground);
+        var accentHex = Hex(best);
+        var accentSoft = Mix(background, best, 0.24);
+        var selection = Mix(background, best, 0.40);
+        var hover = Mix(background, foreground, 0.14);
+        var divider = Mix(background, foreground, isDark ? 0.72 : 0.65);
+        var cursorLine = Mix(background, best, 0.18);
+
+        return new Palette
+        {
+            IsDark = isDark,
+            Base = bg,
+            TintA = "#00000000",
+            TintB = "#00000000",
+            Layer = bg,
+            Panel = bg,
+            PanelStrong = bg,
+            Card = bg,
+            Code = bg,
+            TextPrimary = fg,
+            TextSecondary = fg,
+            TextTertiary = fg,
+            Markup = fg,
+            Accent = accentHex,
+            AccentSoft = accentSoft,
+            Selection = selection,
+            Hairline = fg,
+            StrongStroke = fg,
+            Divider = divider,
+            Hover = hover,
+            Success = accentHex,
+            SuccessSoft = accentSoft,
+            Warning = accentHex,
+            WarningSoft = accentSoft,
+            Danger = accentHex,
+            DangerSoft = accentSoft,
+            Scrim = $"#CC{background.R:X2}{background.G:X2}{background.B:X2}",
+            CursorLine = cursorLine,
+        };
+    }
+
+    private static string Hex(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+
+    /// <summary>把前景色按比例混入底色，得到不透明的派生色（#RRGGBB）。</summary>
+    private static string Mix(Color background, Color foreground, double amount)
+    {
+        amount = Math.Clamp(amount, 0.0, 1.0);
+        var r = (byte)Math.Round((foreground.R * amount) + (background.R * (1 - amount)));
+        var g = (byte)Math.Round((foreground.G * amount) + (background.G * (1 - amount)));
+        var b = (byte)Math.Round((foreground.B * amount) + (background.B * (1 - amount)));
+        return $"#{r:X2}{g:X2}{b:X2}";
+    }
+
+    private static double RelativeLuminance(Color color)
+    {
+        static double Channel(byte value)
+        {
+            var s = value / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+
+        return (0.2126 * Channel(color.R)) + (0.7152 * Channel(color.G)) + (0.0722 * Channel(color.B));
+    }
+
+    private static double ContrastRatio(Color a, Color b)
+    {
+        var la = RelativeLuminance(a);
+        var lb = RelativeLuminance(b);
+        return (Math.Max(la, lb) + 0.05) / (Math.Min(la, lb) + 0.05);
+    }
 
     public static Palette Light { get; } = new()
     {
@@ -58,9 +170,12 @@ internal sealed record Palette
         Hover = "#0B000000",
         Success = "#3FB950",
         SuccessSoft = "#1F3FB950",
+        Warning = "#9D5D00",
+        WarningSoft = "#1F9D5D00",
         Danger = "#C42B1C",
         DangerSoft = "#1FC42B1C",
         Scrim = "#3D000000",
+        CursorLine = "#0D0F6CBD",
     };
 
     public static Palette Dark { get; } = new()
@@ -87,30 +202,36 @@ internal sealed record Palette
         Hover = "#0EFFFFFF",
         Success = "#4CC26A",
         SuccessSoft = "#244CC26A",
+        Warning = "#F4B942",
+        WarningSoft = "#24F4B942",
         Danger = "#FF99A4",
         DangerSoft = "#24FF99A4",
         Scrim = "#66000000",
+        CursorLine = "#0D60CDFF",
     };
 }
 
 /// <summary>尺寸、圆角、间距。取值与 docs/design-spec.md 第 3 章一致。</summary>
 internal static class Metrics
 {
-    public const double ToolbarHeight = 42;
+    public const double ToolbarHeight = 44;
     public const double SidebarWidth = 264;
     public const double AiPanelWidth = 342;
     public const double StatusBarHeight = 28;
 
-    public const double CardRadius = 10;
+    /// <summary>全局统一圆角：对齐 Windows 窗口边框圆角（8 px），除标题栏搜索框胶囊（16 px）外，所有圆角组件共用该值。</summary>
+    public const double Radius = 8;
     public const double CardGap = 12;
     public const double CardGapBottom = 8;
 
     public const double ContentColumn = 660;
-    public const double EditorPaddingTop = 34;
+    // 编辑卡片顶部已有 39 px 的格式栏 + 分隔线，正文与卡片顶保持适度留白。
+    public const double EditorPaddingTop = 18;
     public const double EditorPaddingBottom = 140;
 
     public const double EditorFontSize = 15;
     public const double EditorLineHeight = 29;
+    public const double EditorColumnPadding = 16;
 }
 
 /// <summary>字体族。中文由系统回退链接管，不单独指定衬线体。</summary>
@@ -132,9 +253,21 @@ internal static class Glyphs
     public const string Sun = "\uE706";
     public const string Moon = "\uE708";
     public const string Settings = "\uE713";
+    public const string Info = "\uE946";
     public const string Document = "\uE8A5";
     public const string Send = "\uE724";
     public const string OpenFile = "\uE8E5";
+    public const string Ai = "\uE99A";
+    public const string Undo = "\uE7A7";
+    public const string Redo = "\uE7A6";
+    public const string Export = "\uE78C";
+    public const string Warning = "\uE7BA";
+    public const string Check = "\uE73E";
+    public const string Theme = "\uE790";
+    public const string Folder = "\uE8B7";
+    public const string Refresh = "\uE72C";
+    public const string ChevronDown = "\uE70D";
+    public const string ChevronRight = "\uE76C";
 }
 
 /// <summary>读取并监听系统深浅色设置，使应用默认跟随系统主题。</summary>
@@ -146,5 +279,18 @@ internal static class SystemTheme
         var background = new UISettings().GetColorValue(UIColorType.Background);
         // 浅色系统背景接近白（RGB 高），深色接近黑（RGB 低）。
         return (background.R + background.G + background.B) / 3 < 128;
+    }
+
+    /// <summary>系统是否开启了高对比度主题。</summary>
+    public static bool HighContrastEnabled()
+    {
+        try
+        {
+            return new AccessibilitySettings().HighContrast;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

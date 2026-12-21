@@ -19,6 +19,9 @@ internal readonly record struct SelectionInfo(
     double EditorWidth,
     double EditorHeight);
 
+/// <summary>光标所在行在编辑器客户区内的纵向位置，用于绘制行左侧强调竖条。</summary>
+internal readonly record struct CaretLineInfo(bool Visible, double Top, double Height);
+
 /// <summary>
 /// 编辑控件的宿主桥：文本、选区、语法着色、自动保存、状态栏都从这里汇合。
 /// Reactor 只负责挂载控件，键入路径完全不经过元素树重渲染。
@@ -29,14 +32,22 @@ internal static class EditorBridge
     private static Palette? _palette;
     private static bool _loading;
     private static bool _composing;
+    private static bool _typewriter;
+    private static bool _restoringScroll;
+    private static double _pendingScroll = -1;
+    private static int _scrollRestoreAttempts;
 
     private static DispatcherQueueTimer? _styleTimer;
     private static DispatcherQueueTimer? _statusTimer;
     private static DispatcherQueueTimer? _selectionTimer;
+    private static DispatcherQueueTimer? _scrollRestoreTimer;
+    private static DispatcherQueueTimer? _scrollReleaseTimer;
 
     public static EditorStatus Status { get; private set; }
 
     public static SelectionInfo Selection { get; private set; }
+
+    public static CaretLineInfo CaretLine { get; private set; }
 
     public static event Action? StatusChanged;
 
@@ -89,25 +100,40 @@ internal static class EditorBridge
 
         _box = null;
         _composing = false;
+        _scrollHooked = null;
+        _restoringScroll = false;
+        _pendingScroll = -1;
+        _scrollRestoreAttempts = 0;
 
         StopTimer(ref _styleTimer);
         StopTimer(ref _selectionTimer);
+        StopTimer(ref _scrollRestoreTimer);
+        StopTimer(ref _scrollReleaseTimer);
     }
 
-    /// <summary>把一篇文档灌入编辑控件。此路径不标记 dirty。</summary>
-    public static void Load(string text)
+    /// <summary>把一篇文档灌入编辑控件。此路径不标记 dirty；不传光标时恢复到该标签上次的位置。</summary>
+    public static void Load(string text, int caret = -1)
     {
         if (_box is null)
         {
             return;
         }
 
+        var target = caret >= 0 ? caret : DocumentSession.Active?.Caret ?? 0;
+        target = Math.Clamp(target, 0, text.Length);
+        var scroll = Math.Clamp(DocumentSession.Active?.Scroll ?? 0, 0.0, 1.0);
+
+        // 换文本之前就进入恢复状态：SetText 引发的 ViewChanged 不回写滚动比例、也不驱动打字机居中。
+        _restoringScroll = true;
+        _pendingScroll = scroll;
+        _scrollRestoreAttempts = 0;
+
         _loading = true;
         try
         {
             var document = _box.Document;
             document.SetText(TextSetOptions.None, ToTom(text));
-            document.Selection.SetRange(0, 0);
+            document.Selection.SetRange(target, target);
         }
         finally
         {
@@ -120,7 +146,10 @@ internal static class EditorBridge
         }
 
         PreviewBridge.Update(text);
+        PreviewBridge.RestoreScroll(scroll);
         PublishStatus();
+
+        TryApplyPendingScroll();
     }
 
     public static void SetPalette(Palette palette)
@@ -138,6 +167,213 @@ internal static class EditorBridge
     }
 
     public static void Focus() => _box?.Focus(FocusState.Programmatic);
+
+    /// <summary>打字机模式：光标所在行保持视口 45% 高度（专注模式自动开启）。</summary>
+    public static void SetTypewriter(bool enabled)
+    {
+        if (_typewriter == enabled)
+        {
+            return;
+        }
+
+        _typewriter = enabled;
+        if (enabled)
+        {
+            CenterCaret();
+        }
+    }
+
+    /// <summary>会话恢复：把编辑区滚到标签上次离开时的纵向比例（等待滚动范围就绪后重试）。</summary>
+    private static void TryApplyPendingScroll()
+    {
+        if (!_restoringScroll || _box is null)
+        {
+            return;
+        }
+
+        var viewer = _scrollHooked ?? FindScrollViewer(_box);
+        if (viewer is null)
+        {
+            RetryScrollRestore();
+            return;
+        }
+
+        _scrollHooked = viewer;
+        var target = Math.Clamp(_pendingScroll, 0.0, 1.0);
+        var scrollable = viewer.ScrollableHeight;
+        if (scrollable <= 0 && target > 0.001)
+        {
+            // 文本灌入后滚动范围要等一轮排版才就绪。
+            RetryScrollRestore();
+            return;
+        }
+
+        _pendingScroll = -1;
+        if (target > 0.001 || viewer.VerticalOffset > 0.5)
+        {
+            try
+            {
+                viewer.ChangeView(null, target * scrollable, null, disableAnimation: true);
+            }
+            catch
+            {
+                // 滚动失败保持现状。
+            }
+        }
+
+        // 留一小段抑制窗口，等 ChangeView 引发的 ViewChanged 走完再恢复滚动同步。
+        Schedule(ref _scrollReleaseTimer, 180, () =>
+        {
+            _restoringScroll = false;
+            if (_typewriter)
+            {
+                CenterCaret();
+            }
+        });
+    }
+
+    private static void RetryScrollRestore()
+    {
+        if (++_scrollRestoreAttempts > 30)
+        {
+            _pendingScroll = -1;
+            _restoringScroll = false;
+            if (_typewriter)
+            {
+                CenterCaret();
+            }
+
+            return;
+        }
+
+        Schedule(ref _scrollRestoreTimer, 50, TryApplyPendingScroll);
+    }
+
+    private static void CenterCaret()
+    {
+        if (!_typewriter || _box is null || _loading || _restoringScroll)
+        {
+            return;
+        }
+
+        var viewer = _scrollHooked;
+        if (viewer is null || viewer.ScrollableHeight <= 0 || viewer.ViewportHeight <= 0)
+        {
+            return;
+        }
+
+        double caretY;
+        try
+        {
+            var text = DocumentSession.Active.Text;
+            var position = Math.Clamp(_box.Document.Selection.StartPosition, 0, text.Length);
+            var start = text.Length == 0 ? 0 : Math.Min(position, text.Length - 1);
+            var end = Math.Min(start + 1, text.Length);
+            var range = _box.Document.GetRange(start, end);
+            range.GetRect(PointOptions.Start | PointOptions.ClientCoordinates, out var rect, out _);
+            caretY = rect.Y;
+        }
+        catch
+        {
+            return;
+        }
+
+        var viewport = _box.ActualHeight > 0 ? _box.ActualHeight : viewer.ViewportHeight;
+        var delta = caretY - (viewport * 0.45);
+        if (Math.Abs(delta) < 1.5)
+        {
+            return;
+        }
+
+        var target = Math.Clamp(viewer.VerticalOffset + delta, 0, viewer.ScrollableHeight);
+        if (Math.Abs(target - viewer.VerticalOffset) < 0.5)
+        {
+            return;
+        }
+
+        try
+        {
+            viewer.ChangeView(null, target, null, disableAnimation: true);
+        }
+        catch
+        {
+            // 滚动失败不影响输入。
+        }
+    }
+
+    /// <summary>把编辑器的纵向滚动比例同步给预览（滚动条在模板加载后异步挂接）。</summary>
+    public static void HookScrollSync(RichEditBox box)
+    {
+        var queue = DispatcherQueue.GetForCurrentThread();
+        if (queue is null)
+        {
+            return;
+        }
+
+        void TryHook()
+        {
+            if (!ReferenceEquals(box, _box))
+            {
+                return;
+            }
+
+            var viewer = FindScrollViewer(box);
+            if (viewer is null || ReferenceEquals(viewer, _scrollHooked))
+            {
+                return;
+            }
+
+            _scrollHooked = viewer;
+            viewer.ViewChanged += (_, _) =>
+            {
+                // 滚动时光标行相对视口移动，但不会触发 SelectionChanged，需要手动刷新竖条位置。
+                RefreshCaretLine();
+
+                if (_restoringScroll)
+                {
+                    return;
+                }
+
+                var scrollable = viewer.ScrollableHeight;
+                if (scrollable > 0)
+                {
+                    var ratio = viewer.VerticalOffset / scrollable;
+                    DocumentSession.UpdateScroll(ratio);
+                    PreviewBridge.SyncScroll(ratio);
+                }
+            };
+
+            if (_restoringScroll)
+            {
+                TryApplyPendingScroll();
+            }
+        }
+
+        box.Loaded += (_, _) => queue.TryEnqueue(TryHook);
+        queue.TryEnqueue(TryHook);
+    }
+
+    private static ScrollViewer? _scrollHooked;
+
+    private static ScrollViewer? FindScrollViewer(Microsoft.UI.Xaml.DependencyObject root)
+    {
+        var count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i);
+            if (child is ScrollViewer viewer)
+            {
+                return viewer;
+            }
+
+            if (FindScrollViewer(child) is { } nested)
+            {
+                return nested;
+            }
+        }
+
+        return null;
+    }
 
     public static void NotifyEscape() => Escape?.Invoke();
 
@@ -169,6 +405,10 @@ internal static class EditorBridge
         }
 
         PublishStatus();
+        if (_typewriter)
+        {
+            CenterCaret();
+        }
     }
 
     /// <summary>取当前选区（归一化后）在文档中的位置；无选区时返回光标位。</summary>
@@ -194,7 +434,7 @@ internal static class EditorBridge
     /// <summary>用一段文本替换文档中的区间，作为单步撤销记录。</summary>
     public static void ReplaceRange(int start, int end, string replacement)
     {
-        if (_box is null)
+        if (_box is null || _composing)
         {
             return;
         }
@@ -216,6 +456,11 @@ internal static class EditorBridge
 
     public static void ToggleWrap(string prefix, string suffix)
     {
+        if (_composing)
+        {
+            return;
+        }
+
         var (start, end, selected) = GetSelection();
         if (start == end)
         {
@@ -242,6 +487,11 @@ internal static class EditorBridge
 
     public static void ToggleQuote()
     {
+        if (_composing)
+        {
+            return;
+        }
+
         var (start, end, _) = GetSelection();
         var text = CurrentText;
 
@@ -268,6 +518,11 @@ internal static class EditorBridge
 
     public static void InsertLink()
     {
+        if (_composing)
+        {
+            return;
+        }
+
         var (start, end, selected) = GetSelection();
         var label = string.IsNullOrWhiteSpace(selected) ? "链接文字" : selected;
         var replacement = $"[{label}](url)";
@@ -300,8 +555,63 @@ internal static class EditorBridge
 
         _box.Document.Selection.SetRange(offset, offset);
         _box.Focus(FocusState.Programmatic);
+
+        if (_typewriter)
+        {
+            CenterCaret();
+        }
+        else
+        {
+            // 等选区与焦点落定后的布局再启动滚动动画，避免被控件自身的“光标入视口”打断。
+            var queue = DispatcherQueue.GetForCurrentThread();
+            if (queue is not null)
+            {
+                queue.TryEnqueue(() => ScrollToLine(offset));
+            }
+            else
+            {
+                ScrollToLine(offset);
+            }
+        }
+
         ScheduleSelection();
         ScheduleStatus();
+    }
+
+    /// <summary>大纲跳转：用滚动动画把目标行带到视口上部约三分之一处（约 250ms 缓动）。</summary>
+    private static void ScrollToLine(int position)
+    {
+        var viewer = _scrollHooked;
+        if (_box is null || viewer is null || viewer.ScrollableHeight <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var text = CurrentText;
+            var start = Math.Clamp(position, 0, Math.Max(0, text.Length - 1));
+            var end = Math.Min(start + 1, text.Length);
+            var range = _box.Document.GetRange(start, end);
+            range.GetRect(PointOptions.Start | PointOptions.ClientCoordinates, out var rect, out _);
+            var viewport = viewer.ViewportHeight > 0 ? viewer.ViewportHeight : _box.ActualHeight;
+            if (viewport <= 0)
+            {
+                return;
+            }
+
+            var target = Math.Clamp(viewer.VerticalOffset + rect.Y - (viewport * 0.32), 0, viewer.ScrollableHeight);
+            if (Math.Abs(target - viewer.VerticalOffset) < 1)
+            {
+                return;
+            }
+
+            viewer.ChangeView(null, target, null, disableAnimation: false);
+        }
+        catch
+        {
+            // 滚动失败时 RichEditBox 自身会把光标带入视口。
+        }
     }
 
     public static void SelectAll()
@@ -346,18 +656,37 @@ internal static class EditorBridge
         PreviewBridge.Update(text);
         ScheduleStyle();
         ScheduleStatus();
+        if (_typewriter)
+        {
+            CenterCaret();
+        }
     }
 
     private static void OnSelectionChanged(object sender, RoutedEventArgs args)
     {
+        if (!_loading && _box is not null)
+        {
+            DocumentSession.UpdateCaret(_box.Document.Selection.StartPosition);
+        }
+
         ScheduleSelection();
         ScheduleStatus();
+        if (!_loading && _typewriter)
+        {
+            CenterCaret();
+        }
     }
 
     private static void StartUndoBoundary() => DocumentSession.BeginUndoBoundary();
 
     private static void OnPreviewKeyDown(object sender, KeyRoutedEventArgs args)
     {
+        // 输入法组合期间不拦截任何按键，交给输入法处理。
+        if (_composing)
+        {
+            return;
+        }
+
         var control = IsDown(VirtualKey.Control);
         var shift = IsDown(VirtualKey.Shift);
 
@@ -468,8 +797,43 @@ internal static class EditorBridge
         Schedule(ref _selectionTimer, 150, () =>
         {
             Selection = ComputeSelection();
+            CaretLine = ComputeCaretLine();
             SelectionSettled?.Invoke();
+
+            if (_typewriter)
+            {
+                CenterCaret();
+            }
+
+            // 光标移到其它行时重新着色，让“当前行淡底”跟随光标（离开即消失）。
+            if (_box is not null && _palette is not null)
+            {
+                var text = DocumentSession.Active.Text;
+                if (text.Length > 0 && text.Length <= 120_000)
+                {
+                    var line = MarkupStyler.LineOf(text, _box.Document.Selection.StartPosition);
+                    if (line != MarkupStyler.LastCursorLine)
+                    {
+                        ScheduleStyle();
+                    }
+                }
+            }
         });
+
+    private static void RefreshCaretLine()
+    {
+        if (_box is null)
+        {
+            return;
+        }
+
+        var next = ComputeCaretLine();
+        if (next != CaretLine)
+        {
+            CaretLine = next;
+            SelectionSettled?.Invoke();
+        }
+    }
 
     private static void PublishStatus()
     {
@@ -503,6 +867,32 @@ internal static class EditorBridge
         }
 
         return (line, position - lastBreak);
+    }
+
+    private static CaretLineInfo ComputeCaretLine()
+    {
+        if (_box is null)
+        {
+            return default;
+        }
+
+        var text = DocumentSession.Active.Text;
+        var position = Math.Clamp(_box.Document.Selection.StartPosition, 0, text.Length);
+        var start = text.Length == 0 ? 0 : Math.Min(position, text.Length - 1);
+        var end = Math.Min(start + 1, text.Length);
+
+        try
+        {
+            var range = _box.Document.GetRange(start, end);
+            range.GetRect(PointOptions.Start | PointOptions.ClientCoordinates, out var rect, out _);
+            var height = rect.Height > 0 ? rect.Height : Metrics.EditorLineHeight;
+            var visible = _box.ActualHeight > 0 && rect.Y + height > 0 && rect.Y < _box.ActualHeight;
+            return new CaretLineInfo(visible, rect.Y, height);
+        }
+        catch
+        {
+            return default;
+        }
     }
 
     private static SelectionInfo ComputeSelection()

@@ -44,6 +44,62 @@ public static class TextStats
         return count;
     }
 
+    /// <summary>字符数：默认含空格与换行（不含 \r），<paramref name="includeSpaces"/> 为 false 时只统计非空白字符。</summary>
+    public static int CountCharacters(string text, bool includeSpaces = true)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        var count = 0;
+        foreach (var ch in text)
+        {
+            if (ch == '\r')
+            {
+                continue;
+            }
+
+            if (!includeSpaces && char.IsWhiteSpace(ch))
+            {
+                continue;
+            }
+
+            count++;
+        }
+
+        return count;
+    }
+
+    /// <summary>段落数：连续非空行算一段，空行分隔段落。</summary>
+    public static int CountParagraphs(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        var count = 0;
+        var inParagraph = false;
+
+        foreach (var line in text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            if (line.Trim().Length == 0)
+            {
+                inParagraph = false;
+                continue;
+            }
+
+            if (!inParagraph)
+            {
+                count++;
+                inParagraph = true;
+            }
+        }
+
+        return count;
+    }
+
     private static bool IsCjk(char ch) =>
         (ch >= 0x4E00 && ch <= 0x9FFF) ||
         (ch >= 0x3400 && ch <= 0x4DBF) ||

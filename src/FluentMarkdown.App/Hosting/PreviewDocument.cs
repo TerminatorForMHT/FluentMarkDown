@@ -1,3 +1,5 @@
+using System.Globalization;
+using FluentMarkdown.App.Theming;
 using FluentMarkdown.Core;
 
 namespace FluentMarkdown.App.Hosting;
@@ -5,10 +7,112 @@ namespace FluentMarkdown.App.Hosting;
 /// <summary>预览文档：Markdig 产出正文，外观由这里的一套 CSS token 决定。</summary>
 internal static class PreviewDocument
 {
-    public static string Build(string markdown, bool dark) =>
-        Template
-            .Replace("__THEME__", dark ? "dark" : "light")
-            .Replace("__BODY__", MarkdownHtml.ToBody(markdown));
+    /// <summary>预览专属虚拟主机名：映射到当前文档所在目录，供本地图片引用。</summary>
+    public const string VirtualHostName = "fmd.local";
+
+    public const string VirtualHostBase = "https://fmd.local/";
+
+    public static string Build(string markdown, Palette palette, string? documentDirectory = null, bool highContrast = false)
+    {
+        var body = MarkdownHtml.ToBody(markdown);
+        if (!string.IsNullOrEmpty(documentDirectory))
+        {
+            body = MarkdownImages.RewriteLocalSources(body, VirtualHostBase, documentDirectory);
+        }
+
+        return Template
+            .Replace("__THEME__", palette.IsDark ? "dark" : "light")
+            .Replace("__THEME_STYLE__", BuildThemeStyle(palette, highContrast))
+            .Replace("__BODY__", body);
+    }
+
+    /// <summary>
+    /// 由当前色板生成预览 CSS token：正文/强调/代码底/分隔线等全部取自主题调色板，
+    /// 切换主题或深浅色时随界面同步更新；高对比模式下改用不透明系统色，保证可读性。
+    /// </summary>
+    private static string BuildThemeStyle(Palette p, bool highContrast)
+    {
+        string calloutBg;
+        string calloutBorder;
+        string thumb;
+        if (highContrast)
+        {
+            calloutBg = Css(p.Code);
+            calloutBorder = Css(p.Divider);
+            thumb = Css(p.TextPrimary);
+        }
+        else
+        {
+            calloutBg = Alpha(p.Accent, p.IsDark ? 0.07 : 0.06);
+            calloutBorder = Alpha(p.Accent, p.IsDark ? 0.18 : 0.16);
+            thumb = Alpha(p.TextPrimary, p.IsDark ? 0.22 : 0.20);
+        }
+
+        var tokens =
+            $"--bg:{Css(p.Card)};--text:{Css(p.TextPrimary)};--secondary:{Css(p.TextSecondary)};" +
+            $"--tertiary:{Css(p.TextTertiary)};--accent:{Css(p.Accent)};--code:{Css(p.Code)};" +
+            $"--divider:{Css(p.Divider)};--selection:{Css(p.Selection)};--thumb:{thumb};" +
+            $"--hover:{Css(p.Hover)};--callout-bg:{calloutBg};--callout-border:{calloutBorder};";
+        return $":root{{{tokens}}}";
+    }
+
+    /// <summary>把调色板中的 #RRGGBB / #AARRGGBB 转成 CSS 可识别的颜色。</summary>
+    private static string Css(string hex)
+    {
+        if (!TryParseHex(hex, out var alpha, out var r, out var g, out var b))
+        {
+            return hex;
+        }
+
+        return alpha == 255
+            ? $"#{r:X2}{g:X2}{b:X2}"
+            : $"rgba({r},{g},{b},{(alpha / 255.0).ToString("0.###", CultureInfo.InvariantCulture)})";
+    }
+
+    /// <summary>取 #RRGGBB 的 RGB 分量并叠加指定透明度。</summary>
+    private static string Alpha(string hex, double alpha)
+    {
+        if (!TryParseHex(hex, out _, out var r, out var g, out var b))
+        {
+            return hex;
+        }
+
+        return $"rgba({r},{g},{b},{alpha.ToString("0.###", CultureInfo.InvariantCulture)})";
+    }
+
+    private static bool TryParseHex(string hex, out byte alpha, out byte r, out byte g, out byte b)
+    {
+        alpha = 255;
+        r = 0;
+        g = 0;
+        b = 0;
+        var value = hex.TrimStart('#');
+        try
+        {
+            if (value.Length == 6)
+            {
+                r = Convert.ToByte(value[..2], 16);
+                g = Convert.ToByte(value.Substring(2, 2), 16);
+                b = Convert.ToByte(value.Substring(4, 2), 16);
+                return true;
+            }
+
+            if (value.Length == 8)
+            {
+                alpha = Convert.ToByte(value[..2], 16);
+                r = Convert.ToByte(value.Substring(2, 2), 16);
+                g = Convert.ToByte(value.Substring(4, 2), 16);
+                b = Convert.ToByte(value.Substring(6, 2), 16);
+                return true;
+            }
+        }
+        catch
+        {
+            // 非法十六进制颜色交给 CSS 原样处理。
+        }
+
+        return false;
+    }
 
     private const string Template = """
 <!DOCTYPE html>
@@ -16,32 +120,26 @@ internal static class PreviewDocument
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src * data: file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
-:root {
-  --text: #1A1A1A;
-  --secondary: #5A5A5A;
-  --tertiary: #8B8B8B;
-  --accent: #0F6CBD;
-  --code: #F4F4F4;
-  --divider: rgba(0,0,0,.10);
-  --selection: rgba(15,108,189,.16);
-  --thumb: rgba(0,0,0,.20);
-}
-html.dark {
-  --text: #EDEDED;
-  --secondary: #B0B0B0;
-  --tertiary: #8A8A8A;
-  --accent: #60CDFF;
-  --code: #171717;
-  --divider: rgba(255,255,255,.14);
-  --selection: rgba(96,205,255,.24);
-  --thumb: rgba(255,255,255,.22);
-}
+__THEME_STYLE__
 * { box-sizing: border-box; }
 html, body { background: transparent; }
+/* 页面底色交给固定定位的圆角背板：html/body 保持透明，四角由背板圆角裁出；
+   这样即使 WebView2 合成层裁切出现偏差，卡片圆角外也不会露出直角底色。 */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: var(--bg);
+  border-radius: 7px;
+  pointer-events: none;
+}
 body {
-  margin: 0;
-  padding: 20px 24px 60px 20px;
+  margin: 0 auto;
+  width: calc(100% - 48px);
+  padding: 28px 0 90px 0;
   font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   font-size: 15.5px;
   line-height: 1.88;
@@ -68,18 +166,50 @@ code {
   font-family: "Cascadia Code", Consolas, monospace;
   font-size: 12.5px;
   background: var(--code);
-  border-radius: 4px;
+  border-radius: 8px;
   padding: 2px 5px;
 }
 pre {
   background: var(--code);
   border-radius: 8px;
-  padding: 14px 16px;
   margin: 0 0 1em;
-  overflow-x: auto;
+  overflow: hidden;
   line-height: 1.8;
 }
-pre code { background: none; padding: 0; font-size: 12.5px; }
+pre code {
+  display: block;
+  background: none;
+  border-radius: 0;
+  padding: 12px 16px;
+  overflow-x: auto;
+  font-size: 12.5px;
+}
+.code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--divider);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  color: var(--tertiary);
+}
+.code-header button {
+  appearance: none;
+  background: transparent;
+  border: none;
+  color: var(--tertiary);
+  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", sans-serif;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.code-header:hover button, .code-header button:focus-visible { opacity: 1; }
+.code-header button:hover { background: var(--hover); color: var(--text); }
 blockquote {
   margin: 0 0 1em;
   padding: 2px 0 2px 18px;
@@ -87,6 +217,19 @@ blockquote {
   color: var(--secondary);
 }
 blockquote p:last-child { margin-bottom: 0; }
+.callout {
+  display: flex;
+  gap: 10px;
+  margin: 0 0 1em;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--callout-bg);
+  border: 1px solid var(--callout-border);
+}
+.callout-icon { flex: none; display: inline-flex; margin-top: 5px; color: var(--accent); }
+.callout-icon svg { width: 15px; height: 15px; display: block; }
+.callout-body { min-width: 0; }
+.callout-body p:last-child { margin-bottom: 0; }
 ul, ol { margin: 0 0 1em; padding-left: 22px; }
 li { margin: 4px 0; }
 li > p { margin: 0; }
@@ -100,6 +243,58 @@ del { color: var(--tertiary); }
 </head>
 <body>
 __BODY__
+<script>
+(function () {
+  document.querySelectorAll('pre').forEach(function (pre) {
+    var code = pre.querySelector('code');
+    var lang = '';
+    if (code) {
+      var m = /language-([\w+#-]+)/.exec(code.className || '');
+      if (m) lang = m[1];
+    }
+    var header = document.createElement('div');
+    header.className = 'code-header';
+    var label = document.createElement('span');
+    label.textContent = lang || 'text';
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '复制';
+    btn.addEventListener('click', function () {
+      var text = code ? code.textContent : '';
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(JSON.stringify({ type: 'copy', text: text }));
+      }
+      btn.textContent = '已复制';
+      setTimeout(function () { btn.textContent = '复制'; }, 1200);
+    });
+    header.appendChild(label);
+    header.appendChild(btn);
+    pre.insertBefore(header, pre.firstChild);
+  });
+})();
+var suppressScrollNotifyUntil = 0;
+var lastScrollNotify = 0;
+window.__syncScroll = function (ratio) {
+  // 程序化滚动不当作“用户在预览侧滚动”，避免触发暂停同步。
+  suppressScrollNotifyUntil = Date.now() + 300;
+  var doc = document.documentElement;
+  var max = Math.max(0, doc.scrollHeight - window.innerHeight);
+  window.scrollTo(0, Math.max(0, Math.min(1, ratio)) * max);
+};
+window.addEventListener('scroll', function () {
+  if (Date.now() < suppressScrollNotifyUntil) {
+    return;
+  }
+  var now = Date.now();
+  if (now - lastScrollNotify < 120) {
+    return;
+  }
+  lastScrollNotify = now;
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify({ type: 'userScroll' }));
+  }
+}, { passive: true });
+</script>
 </body>
 </html>
 """;

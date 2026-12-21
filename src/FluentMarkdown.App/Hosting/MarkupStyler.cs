@@ -11,6 +11,25 @@ namespace FluentMarkdown.App.Hosting;
 /// </summary>
 internal static class MarkupStyler
 {
+    /// <summary>上一次着色时段光标所在的行号，用于判断光标移动后是否需要重新着色光标行。</summary>
+    public static int LastCursorLine { get; private set; } = -1;
+
+    /// <summary>计算字符偏移所在的行号（从 0 开始）。</summary>
+    public static int LineOf(string text, int position)
+    {
+        position = Math.Clamp(position, 0, text.Length);
+        var line = 0;
+        for (var i = 0; i < position; i++)
+        {
+            if (text[i] == '\n')
+            {
+                line++;
+            }
+        }
+
+        return line;
+    }
+
     public static void Apply(RichEditBox box, Palette palette)
     {
         try
@@ -32,6 +51,7 @@ internal static class MarkupStyler
         private readonly Color _accent;
         private readonly Color _codeBack;
         private readonly Color _secondary;
+        private readonly Color _cursorLine;
 
         public Pass(RichEditBox box, Palette palette)
         {
@@ -47,6 +67,11 @@ internal static class MarkupStyler
             _accent = Parse(palette.Accent);
             _codeBack = Parse(palette.Code);
             _secondary = Parse(palette.TextSecondary);
+
+            // RichEdit 的字符背景色不走 alpha 混合：直接写带透明度的颜色会按原色实心绘制，
+            // 所以先在调色板层面把“强调色 5%”叠到编辑区底色上，再以不透明色写入 TOM。
+            var surface = BlendOver(Parse(palette.Panel), Parse(palette.Base));
+            _cursorLine = BlendOver(Parse(palette.CursorLine), surface);
         }
 
         public void Run()
@@ -55,6 +80,7 @@ internal static class MarkupStyler
             var text = EditorBridge.Normalize(raw);
             if (text.Length == 0 || text.Length > 120_000)
             {
+                LastCursorLine = -1;
                 return;
             }
 
@@ -66,6 +92,8 @@ internal static class MarkupStyler
             try
             {
                 Reset(text.Length);
+                ApplyCursorLine(text, selectionStart);
+                LastCursorLine = LineOf(text, selectionStart);
 
                 var lineStart = 0;
                 var inFence = false;
@@ -119,6 +147,28 @@ internal static class MarkupStyler
                 format.ForegroundColor = _text;
                 format.BackgroundColor = TextConstants.AutoColor;
             });
+        }
+
+        /// <summary>给光标所在行铺一层强调色淡底（设计稿：光标行 5% 强调色底色）。</summary>
+        private void ApplyCursorLine(string text, int cursor)
+        {
+            if (text.Length == 0)
+            {
+                return;
+            }
+
+            cursor = Math.Clamp(cursor, 0, text.Length);
+            var lineStart = cursor == 0 ? 0 : text.LastIndexOf('\n', cursor - 1) + 1;
+            var lineEnd = text.IndexOf('\n', cursor);
+            if (lineEnd < 0)
+            {
+                lineEnd = text.Length;
+            }
+
+            if (lineEnd > lineStart)
+            {
+                Format(lineStart, lineEnd, format => format.BackgroundColor = _cursorLine);
+            }
         }
 
         private void StyleLine(string line, int offset, ref bool inFence)
@@ -342,6 +392,16 @@ internal static class MarkupStyler
             apply(format);
             range.CharacterFormat = format;
         }
+    }
+
+    private static Color BlendOver(Color foreground, Color background)
+    {
+        var alpha = foreground.A / 255.0;
+        return Color.FromArgb(
+            255,
+            (byte)Math.Round((foreground.R * alpha) + (background.R * (1 - alpha))),
+            (byte)Math.Round((foreground.G * alpha) + (background.G * (1 - alpha))),
+            (byte)Math.Round((foreground.B * alpha) + (background.B * (1 - alpha))));
     }
 
     private static Color Parse(string hex)

@@ -26,6 +26,7 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
         var p = Props.P;
         var (query, setQuery) = UseState(string.Empty);
         var (index, setIndex) = UseState(0);
+        var (hoverKey, setHoverKey) = UseState<string?>(null);
 
         var matched = Filter(query);
         var selected = matched.Count == 0 ? 0 : Math.Clamp(index, 0, matched.Count - 1);
@@ -67,22 +68,33 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
         string? group = null;
         for (var i = 0; i < matched.Count; i++)
         {
-            if (matched[i].Group != group)
+            var command = matched[i];
+            if (command.Group != group)
             {
-                group = matched[i].Group;
-                rows.Add(GroupHeader(group, p));
+                group = command.Group;
+                rows.Add(GroupHeader(group, p).WithKey("group:" + group));
             }
 
-            rows.Add(ResultRow(matched[i], i == selected, p, () => Run(matched[i])));
+            var rowKey = "cmd:" + command.Group + ":" + command.Label;
+            rows.Add(ResultRow(
+                    command,
+                    i == selected,
+                    p,
+                    hoverKey == rowKey,
+                    () => setHoverKey(rowKey),
+                    () => setHoverKey(null),
+                    () => Run(command))
+                .WithKey(rowKey));
         }
 
         if (rows.Count == 0)
         {
-            rows.Add(TextBlock("没有匹配的命令")
+            rows.Add(TextBlock("未找到命令，试试「视图」「文件」等关键词")
                 .FontFamily(Fonts.Text)
                 .FontSize(12)
                 .Foreground(p.TextTertiary)
-                .Margin(left: 14, top: 14, right: 14, bottom: 14));
+                .Margin(left: 14, top: 14, right: 14, bottom: 14)
+                .WithKey("empty"));
         }
 
         var card = Border(
@@ -119,7 +131,7 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
                             HintText("Esc", "关闭", p))
                         .Padding(left: 14, top: 8, right: 14, bottom: 9)))
             .Width(620)
-            .CornerRadius(10)
+            .CornerRadius(Metrics.Radius)
             .Background(Theme.Ref("AcrylicBackgroundFillColorDefaultBrush"))
             .WithBorder(p.StrongStroke, 1);
 
@@ -129,11 +141,13 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
             Border(Empty())
                 .Background(p.Scrim)
                 .Clickable(Props.Close)
+                .FadeMotion(180)
                 .Grid(row: 0, column: 0),
             card
                 .HAlign(HorizontalAlignment.Center)
                 .VAlign(VerticalAlignment.Top)
                 .Margin(top: 88)
+                .PopMotion(180)
                 .Grid(row: 0, column: 0));
     }
 
@@ -160,7 +174,14 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
             .Foreground(p.TextTertiary)
             .Margin(left: 10, top: 8, right: 10, bottom: 4);
 
-    private static Element ResultRow(PaletteCommand command, bool selected, Palette p, Action onClick) =>
+    private static Element ResultRow(
+        PaletteCommand command,
+        bool selected,
+        Palette p,
+        bool hovered,
+        Action onHoverIn,
+        Action onHoverOut,
+        Action onClick) =>
         Border(Grid(
                 columns: [GridSize.Px(22), GridSize.Star(), GridSize.Auto],
                 rows: [GridSize.Star()],
@@ -180,10 +201,14 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
                     .VAlign(VerticalAlignment.Center)
                     .Grid(column: 2)))
             .Height(34)
-            .CornerRadius(6)
-            .Background(selected ? p.AccentSoft : p.Clear)
+            .CornerRadius(Metrics.Radius)
+            .Background(selected ? p.AccentSoft : hovered ? p.Hover : p.Clear)
+            .Interactive(pressedScale: null, pressedOpacity: 0.86f)
+            .OnPointerEntered((_, _) => onHoverIn())
+            .OnPointerExited((_, _) => onHoverOut())
             .Padding(left: 8, top: 0, right: 10, bottom: 0)
-            .Clickable(onClick);
+            .Clickable(onClick)
+            .AutomationName(command.Label);
 
     private static Element HintText(string key, string label, Palette p) =>
         HStack(4,
@@ -192,7 +217,7 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
                     .FontSize(9.5)
                     .Foreground(p.TextTertiary)
                     .Center())
-                .CornerRadius(3)
+                .CornerRadius(Metrics.Radius)
                 .Background(p.Hover)
                 .Padding(left: 5, top: 1, right: 5, bottom: 1),
             TextBlock(label)
