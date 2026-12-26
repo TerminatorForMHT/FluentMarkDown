@@ -6,10 +6,11 @@
 | --- | --- |
 | 产品名（工作名） | Fluent Markdown |
 | 平台 | Windows 11 / Windows 10 1809+ |
-| 技术栈 | WinUI 3（Windows App SDK）+ .NET 9 |
+| 技术栈 | WinUI 3（Windows App SDK 2.3）+ .NET 10（Core 与测试为 .NET 9） |
 | 设计语言 | Fluent 2 · 内容优先的极简变体 |
 | 视觉原型 | [prototype.html](design/prototype/prototype.html)（可交互，明暗双主题） |
-| 文档状态 | v0.1 概念设计，待评审后进入 M0 |
+| 打包分发 | `scripts/build-release.ps1` → `dist/` 便携 zip + 自解压安装包（Setup exe） |
+| 文档状态 | v0.2 已实现（含应用图标、发布打包脚本与安装包） |
 
 ---
 
@@ -129,6 +130,7 @@
 ### 2.5 图标与动效
 
 - 图标统一 20×20 viewBox、1.4–1.5 px 线宽、圆头圆角端点，风格对齐 Segoe Fluent Icons；不使用彩色图标。
+- 应用图标（`Resources/AppIcon.ico` 15 个尺寸 + `Resources/AppIcon.png` 256 px，由 `scripts/make-icons.ps1` 矢量绘制）：遵循微软 Windows 应用图标官方指南——**透明背景上的自由剪影，无底板、无字母**；隐喻为一叠文稿与一支正在书写的钢笔（≤ 2 个隐喻）；对齐 48×48 网格，外曲线圆角 2 px、折角内圆角 1 px（按放大倍数折算）；内容整体放大居中（≤ 24 px 档 1.14 倍、其余 1.19 倍，约占网格 96% × 93%），让任务栏等槽位中的剪影与同类图标体量一致；同一蓝色系调色板（浅蓝纸面、蓝色后页、深蓝标题行 / 亮蓝书写行、蓝色笔身与冰蓝笔环），渐变沿 120° 左上受光，投影（前页→后页、折角与钢笔→前页）仅裁剪在下层图形内；尺寸覆盖 16 / 20 / 24 / 30 / 32 / 36 / 40 / 48 / 60 / 64 / 72 / 80 / 96 / 128 / 256，≤ 24 px 简化正文行并加粗笔画、30–40 px 中等细节、≥ 48 px 完整细节（含笔夹）。用于窗口与任务栏（`AppWindow.SetIcon`）、可执行文件图标、标题栏与关于对话框的品牌标记，以及安装器 / 卸载器。
 - 动效全部由 Composition 驱动（`Theme/Primitives.cs` 的 `Interactive / OverlayMotion / PopMotion / FadeMotion / ListMotion`、`Hosting/Motion.cs` 与 `Components/Segmented.cs`），不参与 XAML 布局、不触发布局重排。
 - 曲线与时长（沿用 Fluent Design 曲线，全部 ≤ 250 ms；窗口入场 550 ms 仅播放一次）：
 
@@ -198,8 +200,10 @@
 - 明暗模式：默认“跟随系统”，随 Windows 深浅色设置实时切换；在设置面板可改为“浅色 / 深色”固定明暗，选择写入会话快照，下次启动恢复。
 - 搜索框居中显示，为白色胶囊（高 32 px、圆角 16 px、1 px 细描边、悬停加强描边），宽度约窗口宽度的 20%（最小 260 px、最大 520 px），内含放大镜图标与"搜索或运行命令"占位文字，右侧提示 `Ctrl K`，是命令面板的唯一显性入口。
 - 标签高度 34 px，圆角 8 px，当前标签使用 `surface.layer` + 1 px 描边；字重 13 px，宽度上限 150 px，超出省略。
-- 标签条位于工具栏左侧动作组（打开文件 / 打开文件夹）之后，左边界对齐编辑卡片左边缘。
+- 标签条位于工具栏左侧动作组（打开文件 / 打开文件夹）之后，左边界对齐首张可见内容卡片（编辑 / 预览）的左边缘。
 - 关闭按钮仅在悬停或激活时出现（20 px 热区），避免视觉噪声。
+- 标签快捷键：`Ctrl+Tab` / `Ctrl+Shift+Tab` 依次切换到下一个 / 上一个标签，`Ctrl+W` 关闭当前标签；`Ctrl+S` 保存，`Ctrl+Shift+S` 另存为。窗口标题同步显示当前文档名与未保存标记（`●`）。鼠标中键点击标签可直接关闭。
+- 标签右键菜单：关闭 / 关闭其他标签 / 关闭右侧标签，分隔线之后为复制文件路径 / 在资源管理器中显示（仅已保存到磁盘的标签显示这两项）。
 
 ### 4.2 侧栏
 
@@ -207,18 +211,24 @@
 - “打开文件 / 打开文件夹”入口位于工具栏左侧动作组，不与文件树混排；文件树只承载工作区文件与“已打开”标签，未打开工作区时在“已打开”下方给出引导提示。
 - 工作区目录行可点击折叠 / 展开：已展开时显示向下箭头，折叠时显示向右箭头并隐藏该目录下所有子项；目录行与文件行同样带悬停底色与按压反馈；切换工作区时重置折叠状态。
 - 文件项高 32 px、13 px 字号；当前项参考 Windows 设置侧栏：中性灰填充底（`fill.hover`）+ 左侧 3 px 强调色竖条 + 字重 500，图标同步变为强调色。
-- 大纲按 H1/H2/H3 缩进，当前滚动位置对应项高亮；点击滚动使用 250 ms 缓动，不跳变。
+- 文件行右键菜单（文件树与「已打开」共用）：打开 / 复制路径 / 在资源管理器中显示。
+- 大纲复用 Core 的 `MarkdownToc` 解析当前文档标题（最多 80 条，按最小标题级别对齐缩进），点击调用 `EditorBridge.GoToLine` 滚动定位；当前滚动位置对应项高亮，跳转使用 250 ms 缓动、不跳变。
 - 底部固定“设置 / 关于”两行入口（细分隔线 + 32 px 行高：13 px 图标 + 12.5 px 文字，悬停中性灰底），不随文件树与大纲滚动；点击“设置”展开设置浮层，点击“关于”打开关于对话框，二者互斥。
 
 ### 4.3 编辑器
 
 **核心识别点**：源码与效果共存。
 
-- Markdown 标记（`#`、`**`、`>`、```、`|`）以 `text.markup` 显示，字号 0.92 em、等宽字体；正文按语义即时加粗 / 放大。
-- 光标所在行：`accent` 5% 底色 + 左侧 2 px 竖条，离开即消失。
-- 顶部内边距 34 px、底部 140 px，保证最后一行可滚动到屏幕中部（打字机模式）。
+- Markdown 标记（`#`、`**`、`>`、```、`|`）以 `text.markup` 显示，字号 0.92 em、等宽字体；正文按语义即时加粗 / 放大。行内代码正文改用等宽字体、不铺背景底纹（RichEdit 的字符背景会铺满整行行框含段后距，深色下形成大色块）。
+- 光标所在行：`accent` 5% 底色 + 左侧 2 px 竖条（与行框上下各内缩 2 px，随滚动同步），离开即消失。
+- 内边距上下各 18 px；文末另留 122 px 底部滚动余量（写在末段段后距上，合计 140 px），保证最后一行可滚动到屏幕中部（打字机模式）。RichEditBox 的 `Padding` 会收缩内部滚动视口，底边距不能当作文末留白，否则正文会在控件底部上方被截断。
 - **浮动格式工具条**：选中文字后 150 ms 出现，位于选区上方 8 px，毛玻璃底 + 8 px 圆角；内容 `B / I / S | 代码 链接 引用 | AI 改写`（“AI 改写”仅在 AI 助手可见时出现，隐藏时工具条同步收窄）；单击按钮不抢焦点（选区保留），Esc 关闭。
 - 输入法：组合字符串使用系统默认下划线样式，不做自定义；中文输入期间禁止触发格式化与自动补全。
+- 智能编辑：`Enter` 自动续写列表（无序 / 有序 / 任务 / 引用），在空列表项处再按 `Enter` 退出列表；`Tab` / `Shift+Tab` 对当前行或选中行块缩进 / 反缩进（空行按 `Tab` 插入两个空格）；`Alt+↑ / ↓` 上下移动当前行或选中行块；`Ctrl+Shift+D` 向下复制当前行或选中行块。
+- 文本变换与整理：`Ctrl+Shift+K` 删除当前行（或选中的行块）；命令面板提供转换为大写 / 小写 / 标题大小写（有选区时作用于选区，无选区时作用于光标所在整行）、插入注释 `<!-- -->`、插入目录（`MarkdownToc.Build` 生成嵌套列表）、格式化表格（`MarkdownTable` 对齐光标所在或选区覆盖的表格，补齐分隔行与单元格空格）以及复制为 HTML / 纯文本（优先取选区，无选区时取整篇文档）。
+- 标题与片段：命令面板提供「设为一级 / 二级 / 三级标题」（再次执行同级命令取消，保留缩进）以及插入代码块、表格、任务列表等片段，片段中的 `$0` 标记光标落点。
+- 查找与替换：`Ctrl+F` 打开查找浮层、`Ctrl+H` 直接进入替换模式；输入即定位第一处匹配，`Enter` / `Shift+Enter` 跳转下一处 / 上一处，`Aa` 切换大小写敏感；替换支持单处与全部替换（全部替换合并为单步撤销）；`Esc` 关闭并把焦点还给编辑器。浮层位于编辑卡片右上角，亚克力底，不挤压正文布局；在预览模式下打开时自动切回分栏。
+- 图片导入：格式栏「图片」按钮、命令面板「插入图片…」、拖入图片文件，或在无文本的剪贴板内容时直接 `Ctrl+V` 粘贴位图；图片复制到当前文档同目录的 `assets/` 下（重名自动追加 `-2`、`-3`），正文插入相对路径引用；未命名文档先分配本地路径。支持 png / jpg / jpeg / gif / webp / bmp / svg。
 
 ### 4.4 预览
 
@@ -227,7 +237,11 @@
 - 代码块：语言标签 + 悬停出现的"复制"；行内代码不加彩色背景以外的高亮。
 - 表格：仅横线，表头 12.5 px / 600 字重，无竖线、无斑马纹。
 - 提示块（`> **提示**` 转为 callout）：`accent` 6% 底 + 16% 描边，左侧图标 15 px，不使用 emoji。
-- 预览不出现滚动条以外的任何控件；"返回顶部"等操作走命令面板。
+- 任务列表复选框可直接点击勾选，回写源文档的 `[ ]` / `[x]`（可撤销、不抢预览焦点；代码围栏内的复选框不参与回写）。
+- 链接：`http(s)` / `mailto` 交给系统打开；相对路径按当前文档目录解析，指向 `.md` / `.markdown` / `.txt` 时在应用内打开新标签，其余本地文件交给系统默认程序；页内 `#` 锚点与导出页不接管。
+- 目录锚点：标题生成稳定 id，预览中点击页内 `#` 锚点滚动到对应标题（`scroll-margin-top` 预留 24 px 呼吸空间）；命令面板「插入目录」可在文首生成嵌套目录列表。
+- 预览缩放：`Ctrl +` / `Ctrl -` / `Ctrl 0`（50%–200%，步进 10%，命令面板与快捷键均可，焦点在编辑器或预览时生效），缩放比例随会话保持，每次重渲染后自动重新应用。
+- 预览除任务列表复选框与滚动条外不出现其他控件；"返回顶部"等操作走命令面板。
 
 ### 4.5 AI 面板
 
@@ -238,16 +252,20 @@
 - 关闭面板后，AI 入口保留在工具栏与浮动工具条，随时可唤起。
 - **显示开关**：设置面板的“AI 助手”分组提供“显示 AI 助手”开关，默认关闭；只有开关打开且配置就绪（本地模型离线可用；云端需合法 http(s) 服务地址与非空模型名称）时，工具栏 AI 入口、AI 面板、“AI 改写”与命令面板中的“切换 AI 面板”才会出现。开关打开但云端配置不完整时保持隐藏，并在设置中用警示色提示补齐配置。
 
-### 4.6 命令面板
+### 4.6 命令面板、快速打开与工作区搜索
 
-- 620 px 宽，距窗口顶部 88 px，背后 3 px 模糊 + 24% 遮罩。
-- 分组：命令 / 最近文件 / 设置（含“打开设置 / 打开关于 / 切换明暗主题”）；每项右侧显示上下文与快捷键。
+命令面板与工作区搜索共用同一浮层规格：620–680 px 宽，距窗口顶部 88 px，背后 3 px 模糊 + 24% 遮罩，卡片亚克力底 + 1 px 强描边，180 ms 淡入 + 缩放浮入。
+
+- **双模式**：`Ctrl K`（或点击标题栏搜索框）进入命令模式；`Ctrl P` 进入快速打开模式（同一个卡片、列表切换为文件）。两种模式下 `Ctrl K` / `Ctrl P` 可互相切换，再次按当前模式的快捷键或 `Esc` 关闭。
+- **命令模式分组**：命令 / 最近文件 / 主题 / 设置（含“打开设置 / 打开关于 / 快捷键速查 / 切换明暗主题”）；每项右侧显示上下文与快捷键。文件组含新建、打开、保存、另存为、关闭标签、导出 PDF / HTML、关闭工作区；编辑组含查找 / 替换、删除当前行、大小写转换、加粗 / 斜体 / 行内代码 / 链接 / 引用块、一至三级标题、插入代码块 / 表格 / 任务列表 / 图片 / 注释 / 目录、格式化表格、复制为 HTML / 纯文本；视图组含视图切换、标签切换、专注 / 打字机、预览回顶与缩放。
+- **快速打开（`Ctrl P`）**：按「已打开 → 工作区 → 最近文件」三段分组列出文件并去重，输入按 `FuzzyMatcher` 模糊匹配路径；每项右侧提示状态（当前 / 未保存 / 所在目录名），同名文件以 `名称 · 父目录` 区分，`Enter` 激活或打开。
+- **工作区搜索（`Ctrl Shift F`）**：搜索工作区内的全部 Markdown 文件（未打开工作区时搜索当前文档），输入 140 ms 防抖后在后台线程扫描（`WorkspaceSearch`），结果按文件分组显示行号与摘录，顶部显示「N 处匹配 · M 个文件」；`Aa` 切换大小写敏感；`↑ ↓` 选择、`Enter` 跳转、`Esc` 关闭。跳转到未打开文件时自动打开并定位到匹配处（预览模式下先切回分栏）；当前文档内跳转直接选中匹配文本并滚动到可视区。
 - 键盘优先：`↑ ↓` 选择、`Enter` 执行、`Esc` 关闭、`Ctrl K` 再按一次关闭。
-- 输入即过滤（子串匹配），无结果时显示"未找到命令，试试…"而不是空白。
+- 输入即过滤（命令名、分组与快捷键提示均参与子串匹配，例如输入 `F1` 或 `Ctrl`），无结果时显示"未找到命令，试试…"而不是空白。
 
 ### 4.7 状态栏
 
-只保留四类信息：保存状态（左侧，绿点 + 时间）、字数与阅读时长、光标位置、编码与语言。点击字数打开文档统计浮层。专注模式开关固定在右下角；专注模式下视图切换（编辑 / 分栏 / 预览）常驻状态栏中部，侧栏随专注模式收起。顶部工具栏不再提供侧栏开关与专注按钮。
+只保留四类信息：保存状态（左侧，绿点 + 时间）、字数与阅读时长（存在选区时显示"N 字 · 已选 M"）、光标位置、编码与语言。点击字数打开文档统计浮层。专注模式开关固定在右下角；专注模式下视图切换（编辑 / 分栏 / 预览）常驻状态栏中部，侧栏随专注模式收起。顶部工具栏不再提供侧栏开关与专注按钮。
 
 ### 4.8 设置面板
 
@@ -263,9 +281,14 @@
 ### 4.9 关于对话框
 
 - 由侧栏底部“关于”打开的居中模态：24% 遮罩 180 ms 淡入 + 440 px 亚克力卡片 180 ms 缩放淡入；Esc、点击遮罩或右上角关闭按钮关闭。
-- 头部：44×44 强调色图标块 + 产品名 `Fluent Markdown` + 版本胶囊 `v{版本号}`（等宽字体、强调色）+ 标语“专注长文写作的 Fluent 风格 Markdown 编辑器” + 关闭按钮。
+- 头部：44×44 应用图标（`Resources/AppIcon.png`）+ 产品名 `Fluent Markdown` + 版本胶囊 `v{版本号}`（等宽字体、强调色）+ 标语“专注长文写作的 Fluent 风格 Markdown 编辑器” + 关闭按钮。
 - 简介段落 + 信息行（版本号、运行环境、预览引擎、配置目录）+ 版权行 `© {年份} Fluent Markdown · 数据仅保存在本机`。
-- 版本号来自程序集元数据：`FluentMarkdown.App.csproj` 的 `<Version>0.1.0</Version>`（`AssemblyInformationalVersion`，去除 `+哈希` 后缀）。
+- 版本号来自程序集元数据：`FluentMarkdown.App.csproj` 的 `<Version>0.2.0</Version>`（`AssemblyInformationalVersion`，去除 `+哈希` 后缀）。
+
+### 4.10 快捷键速查
+
+- 按 `F1` 或通过命令面板「快捷键速查」打开居中浮层：24% 遮罩 + 440 px 亚克力卡片（与关于对话框同一层级与动效），分「文件 / 编辑 / 视图」三组列出常用快捷键（含快速打开 `Ctrl P`、搜索工作区 `Ctrl Shift F`、删除当前行 `Ctrl Shift K`、预览缩放 `Ctrl + / - / 0`），键帽样式与命令面板一致。
+- `Esc`、点击遮罩或右上角关闭按钮关闭；与其他浮层互斥，`Esc` 的关闭顺序为 设置 → 关于 → 快捷键速查 → 工作区搜索 → 查找替换 → 专注模式。
 
 ---
 
@@ -280,7 +303,8 @@
 
 ### 5.2 文件流
 
-- 拖入文件到窗口任意位置即可打开；拖入文件夹则加入工作区。
+- 拖入文件到窗口任意位置即可打开；拖入文件夹则加入工作区；拖入图片（png / jpg / jpeg / gif / webp / bmp / svg）则复制到当前文档 `assets/` 并插入引用。
+- 未命名文档自动保存到 `%LOCALAPPDATA%\FluentMarkdown\`，编号不复用已有文件，避免重启后覆盖；关闭标签或退出应用前会把未落盘内容同步写盘，退出时立即刷新会话快照。
 - 外部修改冲突：状态栏变为琥珀色"文件已被外部修改"，提供"重新加载 / 保留我的版本"。
 - 关闭有未保存改动的标签页时，只在标签上显示圆点并在关闭时二次确认，不弹模态框。
 
@@ -301,14 +325,16 @@
 ```
 FluentMarkDown.sln
 ├─ src/FluentMarkdown.App/          WinUI 3 壳（Reactor，纯 C#，无 XAML）
-│   ├─ Program.cs                   ReactorApp.Run<Shell>(WindowSpec)
-│   ├─ Shell.cs                     根组件：标题栏 + 卡片布局
-│   ├─ Components/                  TitleBar、Sidebar、EditorCard、PreviewCard、AiPanel、CommandPalette、SettingsPanel、AboutPanel、Switch、Segmented
-│   ├─ Hosting/                     RichEditBox / WebView2 的 Reactor 原生控件适配器
-│   └─ Theme/                       颜色 / 字号 / 间距 / 圆角常量（唯一色值来源）
-├─ src/FluentMarkdown.Core/         与 UI 无关：文档模型、命令栈、Markdig 管线、文件服务
-├─ src/FluentMarkdown.Controls/     编辑器内核、预览宿主、浮动工具条（WinUI 控件，不依赖 Reactor）
-└─ tests/                           Core 单元测试 + UI 冒烟
+│   ├─ Program.cs / Shell.cs        入口（ReactorApp.Run<Shell>）与根组件（标题栏、卡片布局、浮层编排、命令列表）
+│   ├─ Components/                  TitleBarArea、Toolbar、Sidebar、EditorCard、PreviewCard、FormatBar、StatusBar、AiPanel、CommandPalette、SearchOverlay、SettingsPanel、AboutPanel 等
+│   ├─ Hosting/                     RichEditBox / WebView2 适配器、DocumentSession、Exporter、PreviewDocument、MarkupStyler、SystemActions 等
+│   ├─ Theme/                       Tokens（Palette / 主题）、Primitives（Glyphs 图标与控件工厂，唯一色值来源）
+│   └─ Resources/                   AppIcon.ico（15 个尺寸：16/20/24/30/32/36/40/48/60/64/72/80/96/128/256）、AppIcon.png（256 px）
+├─ src/FluentMarkdown.Core/         与 UI 无关：MarkdownFile / Html / 编辑、表格、任务、目录、图片、文本检索、工作区扫描与搜索、Diff、统计、大小写转换、模糊匹配、AI 设置与 Provider
+├─ installer/Setup.cs               安装 / 卸载程序源码（C# 5，编译为自解压 stub）
+├─ scripts/make-icons.ps1           矢量绘制应用图标（按尺寸分档简化）→ AppIcon.png / AppIcon.ico
+├─ scripts/build-release.ps1        测试 → 发布 → 便携 zip → 自解压安装包
+└─ tests/FluentMarkdown.Core.Tests/ Core 单元测试（140 项）
 ```
 
 技术选型：`Microsoft.UI.Reactor`（UI 声明层）、`Markdig`、`WebView2`、`Microsoft.Extensions.DependencyInjection`、`Serilog`。
@@ -362,6 +388,7 @@ FluentMarkDown.sln
 - 渲染 120 ms 防抖；只重渲染变更块（基于 AST 节点哈希）。
 - 滚动同步单向为主（编辑 → 预览），用行号映射表；预览侧滚动时暂停同步 1.5 s。
 - 导出 PDF 走 `WebView2.PrintToPdfAsync`，复用同一模板保证所见即所得。
+- 预览缩放 50%–200%（步进 10%）：WinUI 版 WebView2 不暴露 `ZoomFactor`，改用 `document.documentElement.style.zoom` 施加 CSS 缩放，并在 `NavigationCompleted` 中先重新应用缩放再恢复滚动比例。
 
 ### 6.4 AI 接入
 
@@ -382,6 +409,23 @@ FluentMarkDown.sln
 
 无障碍：所有控件提供 `AutomationProperties.Name`；Tab 顺序为 侧栏 → 工具栏 → 编辑区 → AI → 状态栏；支持 200% 缩放与高对比主题；正文与背景对比度 ≥ 7:1。
 
+### 6.6 构建、打包与分发
+
+`scripts/build-release.ps1` 一条命令完成四步，参数：`-Configuration`（默认 Release）、`-Runtime`（`win-x64` / `win-arm64`）、`-OutputDirectory`、`-SkipTests`、`-SkipInstaller`。
+
+1. **测试**：运行 Core 单元测试（140 项）。
+2. **发布**：`dotnet publish` 自包含输出到 `artifacts/publish/FluentMarkdown-<version>-<runtime>/`（内置 Windows App SDK 与 .NET 运行时，目标机器无需另装）。
+3. **便携包**：压缩为 `dist/FluentMarkdown-<version>-<runtime>.zip` 并生成 `.sha256`。
+4. **自解压安装包**：`dist/FluentMarkdown-Setup-<version>-<runtime>.exe` 并生成 `.sha256`。不依赖 Inno Setup / NSIS / WiX：`installer/Setup.cs` 由 .NET Framework 4.x 的 `csc.exe` 编译为 stub（嵌入 `AppIcon.ico` 与 manifest：`asInvoker`、系统 DPI 感知），发布目录打成 zip 负载并追加一份 stub 副本作为 `Uninstall.exe`；最终文件格式为 `[stub][payload zip][8 字节小端负载长度][8 字节 ASCII 魔数 "FMDSTUP1"]`，构建脚本校验总长度后输出。
+
+安装器行为：
+
+- **按用户安装，无需管理员权限**；默认目录 `%LOCALAPPDATA%\Programs\FluentMarkdown`（可改），覆盖安装会替换旧文件而不触碰文档与个人配置（`%LOCALAPPDATA%\FluentMarkdown\`）。
+- 解压负载 → 创建开始菜单快捷方式 `Fluent Markdown.lnk`（可选桌面快捷方式）→ 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FluentMarkdown`（DisplayName / DisplayVersion / Publisher / DisplayIcon / InstallLocation / UninstallString / QuietUninstallString / InstallDate / EstimatedSize / NoModify / NoRepair），在 Windows「设置 → 应用」中可见并可卸载。
+- **卸载**：`Uninstall.exe` 按文件名（或 `--uninstall`）进入卸载模式，关闭正在运行的主程序、删除快捷方式与卸载注册表项、删除除自身外的程序文件，进程退出后延迟约 2 秒清理安装目录。
+- **静默参数**：`--silent`、`--dir=<路径>`、`--no-shortcuts`、`--no-launch`、`--uninstall`（例如 `FluentMarkdown-Setup-0.2.0-win-x64.exe --silent --dir=D:\Apps\FluentMarkdown --no-launch`）。
+- **界面**：WinForms 自绘 Fluent 浅色风格（与主程序浅色 Token 一致：`#F3F3F3` 底、白色头部、应用图标、`#0F6CBD` 强调色主按钮），安装与卸载共用后台线程 + 进度条 + 状态文案，完成后切换为完成页；进行中不可关闭窗口。
+
 ---
 
 ## 7. 里程碑
@@ -394,6 +438,7 @@ FluentMarkDown.sln
 | M3 写作工具 | 命令面板、浮动工具条、专注模式、打字机模式、导出 PDF/HTML | 全键盘完成"新建 → 写作 → 导出" |
 | M4 AI | 面板、流式回答、Diff 预览、本地模型接入 | AI 操作全部可撤销；离线可用 |
 | M5 打磨 | 无障碍、高对比、性能回归、安装包 | 通过 UI 自动化冒烟与无障碍检查 |
+| v0.2 增量 | 标签条与首张卡片左对齐修复、Fluent 应用图标（依官方指南重设计：透明自由剪影的文稿 + 钢笔，15 尺寸分档简化）、命令面板双模式（`Ctrl P` 快速打开）、工作区搜索（`Ctrl Shift F`）、目录与锚点、表格格式化、复制为 HTML / 纯文本、标签与文件右键菜单、预览缩放、Core 新模块与单元测试（140 项）、`build-release.ps1` + 自解压安装包 | 安装包静默安装 / 卸载、快捷方式、注册表卸载项均已验证 |
 
 ---
 

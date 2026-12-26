@@ -30,6 +30,33 @@ internal static class FilePickers
         return file?.Path;
     }
 
+    /// <summary>选取要导入到文档旁 assets 目录的图片。</summary>
+    public static async Task<string?> PickImageAsync()
+    {
+        if (Host is null)
+        {
+            return null;
+        }
+
+        var picker = new FileOpenPicker
+        {
+            SuggestedStartLocation = PickerLocationId.PicturesLibrary,
+        };
+
+        picker.FileTypeFilter.Add(".png");
+        picker.FileTypeFilter.Add(".jpg");
+        picker.FileTypeFilter.Add(".jpeg");
+        picker.FileTypeFilter.Add(".gif");
+        picker.FileTypeFilter.Add(".webp");
+        picker.FileTypeFilter.Add(".bmp");
+        picker.FileTypeFilter.Add(".svg");
+
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(Host));
+
+        var file = await picker.PickSingleFileAsync();
+        return file?.Path;
+    }
+
     public static async Task<string?> PickFolderAsync()
     {
         if (Host is null)

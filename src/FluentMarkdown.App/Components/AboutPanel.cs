@@ -17,6 +17,34 @@ internal static class AppInfo
 
     public static string Version { get; } = ResolveVersion();
 
+    /// <summary>应用图标文件（.ico，多尺寸，用于窗口 / 任务栏与安装器）。</summary>
+    public static string IconIcoPath => Path.Combine(AppContext.BaseDirectory, "Resources", "AppIcon.ico");
+
+    /// <summary>应用图标 PNG（256px，用于界面内展示）。</summary>
+    public static string IconPngPath => Path.Combine(AppContext.BaseDirectory, "Resources", "AppIcon.png");
+
+    /// <summary>供 Image 元素使用的本地 file URI；文件缺失时回退到图标名占位。</summary>
+    public static string IconPngUri
+    {
+        get
+        {
+            try
+            {
+                var path = IconPngPath;
+                if (File.Exists(path))
+                {
+                    return new Uri(path).AbsoluteUri;
+                }
+            }
+            catch
+            {
+                // 回退到占位地址。
+            }
+
+            return "ms-appx:///Resources/AppIcon.png";
+        }
+    }
+
     private static string ResolveVersion()
     {
         var assembly = typeof(AppInfo).Assembly;
@@ -50,11 +78,11 @@ internal sealed class AboutPanel : Component<AboutPanelProps>
         var header = Grid(
             columns: [GridSize.Auto, GridSize.Star(), GridSize.Auto],
             rows: [GridSize.Star()],
-            Border(Prim.GlyphIcon(Glyphs.Document, p, 20, p.Accent))
+            Border(Image(AppInfo.IconPngUri)
+                    .Size(44, 44)
+                    .AccessibilityHidden())
                 .Size(44, 44)
                 .CornerRadius(Metrics.Radius)
-                .Background(p.AccentSoft)
-                .WithBorder(p.Hairline, 1)
                 .Grid(column: 0),
             VStack(3,
                     HStack(8,

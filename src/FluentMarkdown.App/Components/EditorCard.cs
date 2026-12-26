@@ -17,16 +17,23 @@ using FluentMarkdown.App.Theming;
 /// </summary>
 internal static class EditorCard
 {
-    public static Element Render(Palette p, Action onOpenAi, bool showAi, Action<FrameworkElement>? onMount = null)
+    public static Element Render(
+        Palette p,
+        Action onOpenAi,
+        bool showAi,
+        FindBarMode findMode,
+        Action<FindBarMode> setFindMode,
+        Action<FrameworkElement>? onMount = null)
     {
         EditorBridge.SetPalette(p);
 
-        // 编辑区与格式条浮层同处一个单元格：两者都横向撑满卡片，坐标系天然一致。
+        // 编辑区、格式条浮层与查找栏同处一个单元格：都横向撑满卡片，坐标系天然一致。
         var editorArea = Grid(
             columns: [GridSize.Star()],
             rows: [GridSize.Star()],
             MarkdownSurface(p).Grid(row: 0),
-            Component<FormatBarLayer, FormatBarProps>(new FormatBarProps(p, showAi, onOpenAi)).Grid(row: 0));
+            Component<FormatBarLayer, FormatBarProps>(new FormatBarProps(p, showAi, onOpenAi)).Grid(row: 0),
+            Component<FindBarLayer, FindBarProps>(new FindBarProps(p, findMode, setFindMode)).Grid(row: 0));
 
         var card = Grid(
             columns: [GridSize.Star()],
@@ -53,7 +60,9 @@ internal static class EditorCard
                 VerticalRule(p),
                 FormatButton("代码", p, () => EditorBridge.ToggleWrap("`", "`"), automationName: "行内代码"),
                 FormatButton("链接", p, EditorBridge.InsertLink, automationName: "插入链接"),
-                FormatButton("引用", p, EditorBridge.ToggleQuote, automationName: "引用块"))
+                FormatButton("引用", p, EditorBridge.ToggleQuote, automationName: "引用块"),
+                VerticalRule(p),
+                FormatButton("图片", p, () => _ = DocumentSession.InsertImageFromPickerAsync(), automationName: "插入图片"))
             .VAlign(VerticalAlignment.Center)
             .HAlign(HorizontalAlignment.Left))
         .Height(40)

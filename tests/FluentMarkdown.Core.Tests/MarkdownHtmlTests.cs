@@ -81,4 +81,14 @@ public class MarkdownHtmlTests
         Assert.Contains("<blockquote>", html);
         Assert.DoesNotContain("callout-tip", html);
     }
+
+    [Fact]
+    public void ToBody_RendersTaskListCheckboxes()
+    {
+        var html = MarkdownHtml.ToBody("- [ ] todo\n- [x] done");
+
+        Assert.Contains("contains-task-list", html);
+        Assert.Contains("type=\"checkbox\"", html);
+        Assert.Contains("checked", html);
+    }
 }

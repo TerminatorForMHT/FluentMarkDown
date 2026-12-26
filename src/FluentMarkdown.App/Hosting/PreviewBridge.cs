@@ -8,6 +8,8 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.Web.WebView2.Core;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
+using Launcher = Windows.System.Launcher;
 
 namespace FluentMarkdown.App.Hosting;
 
@@ -19,6 +21,9 @@ namespace FluentMarkdown.App.Hosting;
 internal static class PreviewBridge
 {
     private const double PreviewScrollPauseMilliseconds = 1500;
+    private const double MinZoom = 0.5;
+    private const double MaxZoom = 2.0;
+    private const double ZoomStep = 0.1;
 
     /// <summary>预览裁切圆角：卡片圆角 8 减去 1px 发丝边框，让 WebView2 内容贴合卡片内缘。</summary>
     private const float PreviewClipRadius = 7f;
@@ -34,10 +39,46 @@ internal static class PreviewBridge
     private static DateTime _previewScrolledAt = DateTime.MinValue;
     private static double _lastRatio;
     private static string? _mappedFolder;
+    private static double _zoom = 1.0;
 
     public static bool IsDark => _palette.IsDark;
 
     public static bool IsReady => _ready && _view is not null;
+
+    /// <summary>当前预览缩放比例（1.0 为 100%）。</summary>
+    public static double Zoom => _zoom;
+
+    public static void ZoomIn() => SetZoom(_zoom + ZoomStep);
+
+    public static void ZoomOut() => SetZoom(_zoom - ZoomStep);
+
+    public static void ResetZoom() => SetZoom(1.0);
+
+    /// <summary>设置预览缩放比例（0.5–2.0），同步到预览页面的 CSS 缩放。</summary>
+    public static void SetZoom(double zoom)
+    {
+        var next = Math.Clamp(Math.Round(zoom, 2), MinZoom, MaxZoom);
+        if (Math.Abs(next - _zoom) < 0.001)
+        {
+            return;
+        }
+
+        _zoom = next;
+        ApplyZoom();
+    }
+
+    private static void ApplyZoom()
+    {
+        if (!_ready || _view is null)
+        {
+            return;
+        }
+
+        // WinUI 的 WebView2 不暴露 ZoomFactor，用标准 CSS zoom 缩放根元素；
+        // 每次 NavigateToString 后都要重新应用（见 NavigationCompleted）。
+        var value = _zoom.ToString("0.###", CultureInfo.InvariantCulture);
+        _ = SafeExecuteAsync($"document.documentElement.style.zoom = '{value}'");
+    }
 
     public static void Attach(WebView2 view)
     {
@@ -205,7 +246,11 @@ internal static class PreviewBridge
         core.Settings.AreDevToolsEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
         core.WebMessageReceived += (_, args) => HandleWebMessage(args);
-        core.NavigationCompleted += (_, _) => RestoreScrollAfterNavigation();
+        core.NavigationCompleted += (_, _) =>
+        {
+            ApplyZoom();
+            RestoreScrollAfterNavigation();
+        };
 
         _ready = true;
         Render();
@@ -234,32 +279,137 @@ internal static class PreviewBridge
                 return;
             }
 
-            if (type == "userScroll")
+            switch (type)
             {
-                _previewScrolledAt = DateTime.UtcNow;
-                return;
-            }
+                case "userScroll":
+                    _previewScrolledAt = DateTime.UtcNow;
+                    return;
+                case "copy":
+                    CopyToClipboard(root);
+                    return;
+                case "toggleTask":
+                    if (root.TryGetProperty("index", out var indexElement) && indexElement.TryGetInt32(out var index))
+                    {
+                        DocumentSession.ToggleTask(index);
+                    }
 
-            if (type != "copy")
-            {
-                return;
-            }
+                    return;
+                case "openLink":
+                    var href = root.TryGetProperty("href", out var hrefElement) ? hrefElement.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(href))
+                    {
+                        _ = OpenLinkAsync(href!);
+                    }
 
-            var text = root.TryGetProperty("text", out var content) ? content.GetString() : null;
-            if (text is null)
-            {
-                return;
+                    return;
             }
-
-            var package = new DataPackage();
-            package.SetText(text);
-            Clipboard.SetContent(package);
-            Clipboard.Flush();
         }
         catch
         {
-            // 复制失败不影响预览。
+            // 消息解析失败不影响预览。
         }
+    }
+
+    private static void CopyToClipboard(JsonElement root)
+    {
+        var text = root.TryGetProperty("text", out var content) ? content.GetString() : null;
+        if (text is null)
+        {
+            return;
+        }
+
+        var package = new DataPackage();
+        package.SetText(text);
+        Clipboard.SetContent(package);
+        Clipboard.Flush();
+    }
+
+    /// <summary>预览内链接：外部地址交给系统浏览器，本地 Markdown 在应用内打开，其它本地文件交给默认程序。</summary>
+    private static async Task OpenLinkAsync(string href)
+    {
+        try
+        {
+            var value = href.Trim();
+            if (value.Length == 0)
+            {
+                return;
+            }
+
+            if (value.StartsWith("//", StringComparison.Ordinal))
+            {
+                value = "https:" + value;
+            }
+
+            if (Path.IsPathRooted(value))
+            {
+                await OpenLocalPathAsync(Path.GetFullPath(value));
+                return;
+            }
+
+            if (Uri.TryCreate(value, UriKind.Absolute, out var uri))
+            {
+                if (uri.Scheme is "http" or "https" or "mailto")
+                {
+                    await Launcher.LaunchUriAsync(uri);
+                    return;
+                }
+
+                if (uri.IsFile)
+                {
+                    await OpenLocalPathAsync(uri.LocalPath);
+                }
+
+                return;
+            }
+
+            // 相对路径：按当前文档所在目录解析（去掉 #片段 与 ?查询）。
+            var documentPath = DocumentSession.Active?.Path;
+            var directory = string.IsNullOrEmpty(documentPath) ? null : Path.GetDirectoryName(documentPath);
+            if (string.IsNullOrEmpty(directory))
+            {
+                return;
+            }
+
+            var relative = value;
+            var cut = relative.IndexOfAny(['#', '?']);
+            if (cut >= 0)
+            {
+                relative = relative[..cut];
+            }
+
+            if (relative.Length == 0)
+            {
+                return;
+            }
+
+            relative = Uri.UnescapeDataString(relative).Replace('/', Path.DirectorySeparatorChar);
+            var full = Path.GetFullPath(Path.Combine(directory, relative));
+            await OpenLocalPathAsync(full);
+        }
+        catch
+        {
+            // 链接无法解析或目标不存在时静默忽略。
+        }
+    }
+
+    private static async Task OpenLocalPathAsync(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        var extension = Path.GetExtension(path);
+        if (extension.Equals(".md", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".markdown", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))
+        {
+            await DocumentSession.OpenPathAsync(path);
+            return;
+        }
+
+        var file = await StorageFile.GetFileFromPathAsync(path);
+        await Launcher.LaunchFileAsync(file);
     }
 
     private static void Schedule()

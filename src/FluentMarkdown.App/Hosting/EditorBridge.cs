@@ -1,3 +1,4 @@
+using System.Text;
 using FluentMarkdown.App.Theming;
 using FluentMarkdown.Core;
 using Microsoft.UI.Dispatching;
@@ -5,12 +6,15 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
 using Windows.UI.Core;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace FluentMarkdown.App.Hosting;
 
-internal readonly record struct EditorStatus(int Words, int Line, int Column, bool HasSelection);
+internal readonly record struct EditorStatus(int Words, int Line, int Column, bool HasSelection, int SelectedCharacters);
 
 internal readonly record struct SelectionInfo(
     bool HasSelection,
@@ -57,7 +61,45 @@ internal static class EditorBridge
 
     public static event Action? PaletteRequested;
 
+    public static event Action? QuickOpenRequested;
+
+    public static event Action? WorkspaceSearchRequested;
+
+    /// <summary>参数为 true 时打开替换模式（Ctrl+H），否则为查找模式（Ctrl+F）。</summary>
+    public static event Action<bool>? FindRequested;
+
+    public static bool IsAttached => _box is not null;
+
     public static string CurrentText => DocumentSession.Active.Text;
+
+    /// <summary>当前选区的文本；没有选区或编辑区未挂载时返回空串（复制为 HTML / 纯文本时优先使用）。</summary>
+    public static string SelectedText
+    {
+        get
+        {
+            if (_box is null)
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                var selection = _box.Document.Selection;
+                if (selection.Length <= 0)
+                {
+                    return string.Empty;
+                }
+
+                var range = _box.Document.GetRange(selection.StartPosition, selection.StartPosition + selection.Length);
+                range.GetText(TextGetOptions.None, out var raw);
+                return Normalize(raw);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+    }
 
     public static void Attach(RichEditBox box)
     {
@@ -74,6 +116,7 @@ internal static class EditorBridge
         box.TextCompositionStarted += OnCompositionStarted;
         box.TextCompositionEnded += OnCompositionEnded;
         box.Unloaded += OnUnloaded;
+        box.Paste += OnPaste;
         box.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown), true);
         box.DisabledFormattingAccelerators =
             DisabledFormattingAccelerators.Bold |
@@ -96,6 +139,7 @@ internal static class EditorBridge
         _box.TextCompositionStarted -= OnCompositionStarted;
         _box.TextCompositionEnded -= OnCompositionEnded;
         _box.Unloaded -= OnUnloaded;
+        _box.Paste -= OnPaste;
         _box.RemoveHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler(OnPreviewKeyDown));
 
         _box = null;
@@ -271,7 +315,7 @@ internal static class EditorBridge
             var end = Math.Min(start + 1, text.Length);
             var range = _box.Document.GetRange(start, end);
             range.GetRect(PointOptions.Start | PointOptions.ClientCoordinates, out var rect, out _);
-            caretY = rect.Y;
+            caretY = TomToBox(rect.X, rect.Y).Y;
         }
         catch
         {
@@ -452,6 +496,734 @@ internal static class EditorBridge
         var caret = start + replacement.Length;
         document.Selection.SetRange(caret, caret);
         _box.Focus(FocusState.Programmatic);
+    }
+
+    /// <summary>不抢焦点的区间替换：保持（平移）原有选区，用于预览端勾选任务等后台修改。</summary>
+    public static void ReplaceAt(int start, int end, string replacement)
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        start = Math.Clamp(start, 0, text.Length);
+        end = Math.Clamp(end, start, text.Length);
+
+        var document = _box.Document;
+        var selectionStart = Math.Clamp(document.Selection.StartPosition, 0, text.Length);
+        var selectionEnd = Math.Clamp(document.Selection.EndPosition, 0, text.Length);
+        document.GetRange(start, end).SetText(TextSetOptions.None, ToTom(replacement));
+
+        var delta = replacement.Length - (end - start);
+        var newLength = Math.Max(0, text.Length + delta);
+        int Shift(int position) => position <= start
+            ? position
+            : position >= end
+                ? position + delta
+                : start + Math.Min(position - start, replacement.Length);
+        document.Selection.SetRange(
+            Math.Clamp(Shift(selectionStart), 0, newLength),
+            Math.Clamp(Shift(selectionEnd), 0, newLength));
+    }
+
+    /// <summary>
+    /// 把一组匹配替换为同一段文本，作为单步撤销；不抢焦点。
+    /// 少量匹配逐个改写，大量匹配整篇重写一次，避免反复触发文本变更链路。
+    /// </summary>
+    public static int ApplyReplacements(IReadOnlyList<TextSearch.TextMatch> matches, string replacement)
+    {
+        if (_box is null || _composing || matches.Count == 0)
+        {
+            return 0;
+        }
+
+        replacement ??= string.Empty;
+        var text = CurrentText;
+        var document = _box.Document;
+        var selectionStart = Math.Clamp(document.Selection.StartPosition, 0, text.Length);
+        var selectionEnd = Math.Clamp(document.Selection.EndPosition, 0, text.Length);
+
+        var ascending = new List<TextSearch.TextMatch>(matches.Count);
+        foreach (var match in matches)
+        {
+            if (match.Start >= 0 && match.End <= text.Length)
+            {
+                ascending.Add(match);
+            }
+        }
+
+        if (ascending.Count == 0)
+        {
+            return 0;
+        }
+
+        ascending.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var applied = 0;
+
+        _loading = true;
+        try
+        {
+            if (ascending.Count > 100)
+            {
+                var builder = new StringBuilder(text.Length);
+                var cursor = 0;
+                foreach (var match in ascending)
+                {
+                    if (match.Start < cursor)
+                    {
+                        continue;
+                    }
+
+                    builder.Append(text, cursor, match.Start - cursor);
+                    builder.Append(replacement);
+                    cursor = match.End;
+                    applied++;
+                }
+
+                builder.Append(text, cursor, text.Length - cursor);
+                document.SetText(TextSetOptions.None, ToTom(builder.ToString()));
+            }
+            else
+            {
+                for (var i = ascending.Count - 1; i >= 0; i--)
+                {
+                    var match = ascending[i];
+                    document.GetRange(match.Start, match.End).SetText(TextSetOptions.None, ToTom(replacement));
+                    applied++;
+                }
+            }
+        }
+        finally
+        {
+            _loading = false;
+        }
+
+        var updated = Normalize(GetRawText(_box));
+        var newLength = updated.Length;
+        int Map(int position)
+        {
+            var shift = 0;
+            foreach (var match in ascending)
+            {
+                if (match.End <= position)
+                {
+                    shift += replacement.Length - match.Length;
+                }
+                else if (match.Start < position)
+                {
+                    return match.Start + shift;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            return position + shift;
+        }
+
+        document.Selection.SetRange(
+            Math.Clamp(Map(selectionStart), 0, newLength),
+            Math.Clamp(Map(selectionEnd), 0, newLength));
+
+        if (!string.Equals(updated, text, StringComparison.Ordinal))
+        {
+            DocumentSession.BeginUndoBoundary();
+            DocumentSession.UpdateActiveText(updated);
+            PreviewBridge.Update(updated);
+            ScheduleStyle();
+            ScheduleStatus();
+        }
+
+        return applied;
+    }
+
+    /// <summary>不抢焦点地选中区间（查找定位使用）；focus 为 false 时只滚动到目标附近。</summary>
+    public static void SelectRange(int start, int end, bool focus = true)
+    {
+        if (_box is null)
+        {
+            return;
+        }
+
+        var length = CurrentText.Length;
+        start = Math.Clamp(start, 0, length);
+        end = Math.Clamp(end, start, length);
+        _box.Document.Selection.SetRange(start, end);
+
+        if (focus)
+        {
+            _box.Focus(FocusState.Programmatic);
+            return;
+        }
+
+        var queue = DispatcherQueue.GetForCurrentThread();
+        if (queue is not null)
+        {
+            queue.TryEnqueue(() => ScrollToLine(start));
+        }
+        else
+        {
+            ScrollToLine(start);
+        }
+
+        ScheduleSelection();
+        ScheduleStatus();
+    }
+
+    /// <summary>插入预设片段；片段中的 $0 表示插入后光标落点。</summary>
+    public static void InsertSnippet(string snippet)
+    {
+        if (_box is null || _composing || string.IsNullOrEmpty(snippet))
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        var (start, end, _) = GetSelection();
+        var isBlock = snippet.StartsWith("```", StringComparison.Ordinal) ||
+                      snippet.StartsWith("|", StringComparison.Ordinal) ||
+                      snippet.StartsWith("- [", StringComparison.Ordinal) ||
+                      snippet.StartsWith("<!--", StringComparison.Ordinal);
+        var prefix = isBlock && start > 0 && text[start - 1] != '\n' ? "\n" : string.Empty;
+
+        var marker = snippet.IndexOf("$0", StringComparison.Ordinal);
+        var clean = marker >= 0 ? snippet[..marker] + snippet[(marker + 2)..] : snippet;
+        ReplaceRange(start, end, prefix + clean);
+
+        if (marker >= 0)
+        {
+            var caret = start + prefix.Length + marker;
+            Select(caret, caret);
+        }
+    }
+
+    /// <summary>把选区所在（或光标所在）的行切换为指定级别的标题，同级则取消标题。</summary>
+    public static void ToggleHeading(int level)
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        var (start, end, _) = GetSelection();
+        var blockStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+        var effectiveEnd = end;
+        if (end > start && text[end - 1] == '\n')
+        {
+            effectiveEnd = end - 1;
+        }
+
+        var blockEnd = text.IndexOf('\n', effectiveEnd);
+        if (blockEnd < 0)
+        {
+            blockEnd = text.Length;
+        }
+
+        var block = text[blockStart..blockEnd];
+        var replacement = MarkdownEditing.ToggleHeadingLines(block, level);
+        if (string.Equals(block, replacement, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var delta = replacement.Length - block.Length;
+        var caretOffset = start - blockStart;
+        var endOffset = end - blockStart;
+        ReplaceRange(blockStart, blockEnd, replacement);
+
+        if (start == end)
+        {
+            var caret = blockStart + Math.Clamp(caretOffset + delta, 0, replacement.Length);
+            Select(caret, caret);
+        }
+        else
+        {
+            Select(blockStart, blockStart + replacement.Length);
+        }
+    }
+
+    /// <summary>Tab / Shift+Tab：空行插入两个空格，多行或整行按块缩进/反缩进。</summary>
+    private static void IndentSelection(bool outdent)
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        var (start, end, _) = GetSelection();
+
+        if (start == end && !outdent)
+        {
+            var lineStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+            var lineEnd = text.IndexOf('\n', start);
+            if (lineEnd < 0)
+            {
+                lineEnd = text.Length;
+            }
+
+            if (string.IsNullOrWhiteSpace(text[lineStart..lineEnd]))
+            {
+                ReplaceRange(start, start, "  ");
+                return;
+            }
+        }
+
+        var blockStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+        var effectiveEnd = end;
+        if (end > start && text[end - 1] == '\n')
+        {
+            effectiveEnd = end - 1;
+        }
+
+        var blockEnd = text.IndexOf('\n', effectiveEnd);
+        if (blockEnd < 0)
+        {
+            blockEnd = text.Length;
+        }
+
+        var block = text[blockStart..blockEnd];
+        var replacement = outdent ? MarkdownEditing.OutdentLines(block) : MarkdownEditing.IndentLines(block);
+        if (string.Equals(block, replacement, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var caretOffset = start - blockStart;
+        var endOffset = end - blockStart;
+        ReplaceRange(blockStart, blockEnd, replacement);
+        Select(
+            blockStart + Math.Clamp(caretOffset, 0, replacement.Length),
+            blockStart + Math.Clamp(endOffset, 0, replacement.Length));
+    }
+
+    /// <summary>Alt+↑/↓：把选区所在行块与相邻行交换。</summary>
+    private static void MoveLines(int direction)
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        var (start, end, _) = GetSelection();
+        var blockStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+        var effectiveEnd = end;
+        if (end > start && text[end - 1] == '\n')
+        {
+            effectiveEnd = end - 1;
+        }
+
+        var blockEnd = text.IndexOf('\n', effectiveEnd);
+        if (blockEnd < 0)
+        {
+            blockEnd = text.Length;
+        }
+
+        var block = text[blockStart..blockEnd];
+        var offset = start - blockStart;
+        var endOffset = effectiveEnd - blockStart;
+
+        if (direction < 0)
+        {
+            if (blockStart == 0)
+            {
+                return;
+            }
+
+            var prevStart = blockStart >= 2 ? text.LastIndexOf('\n', blockStart - 2) + 1 : 0;
+            var prev = text[prevStart..(blockStart - 1)];
+            ReplaceRange(prevStart, blockEnd, block + "\n" + prev);
+            Select(prevStart + offset, prevStart + endOffset);
+        }
+        else
+        {
+            if (blockEnd >= text.Length)
+            {
+                return;
+            }
+
+            var nextStart = blockEnd + 1;
+            var nextEnd = text.IndexOf('\n', nextStart);
+            if (nextEnd < 0)
+            {
+                nextEnd = text.Length;
+            }
+
+            var next = text[nextStart..nextEnd];
+            ReplaceRange(blockStart, nextEnd, next + "\n" + block);
+            var shifted = blockStart + next.Length + 1;
+            Select(shifted + offset, shifted + endOffset);
+        }
+    }
+
+    /// <summary>Ctrl+Shift+D：复制选区所在行块，光标/选区落到新复制的块上。</summary>
+    private static void DuplicateLines()
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        var (start, end, _) = GetSelection();
+        var blockStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+        var effectiveEnd = end;
+        if (end > start && text[end - 1] == '\n')
+        {
+            effectiveEnd = end - 1;
+        }
+
+        var blockEnd = text.IndexOf('\n', effectiveEnd);
+        if (blockEnd < 0)
+        {
+            blockEnd = text.Length;
+        }
+
+        var block = text[blockStart..blockEnd];
+        var offset = start - blockStart;
+        var endOffset = effectiveEnd - blockStart;
+        ReplaceRange(blockEnd, blockEnd, "\n" + block);
+        var shifted = blockStart + block.Length + 1;
+        Select(shifted + offset, shifted + endOffset);
+    }
+
+    /// <summary>Ctrl+Shift+K：删除选区所在（或光标所在）的整行。</summary>
+    public static void DeleteLines()
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        if (text.Length == 0)
+        {
+            return;
+        }
+
+        var (start, end, _) = GetSelection();
+        var blockStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+        var effectiveEnd = end;
+        if (end > start && text[end - 1] == '\n')
+        {
+            effectiveEnd = end - 1;
+        }
+
+        var lineEnd = effectiveEnd >= text.Length ? -1 : text.IndexOf('\n', effectiveEnd);
+        if (lineEnd >= 0)
+        {
+            ReplaceRange(blockStart, lineEnd + 1, string.Empty);
+            Select(blockStart, blockStart);
+            return;
+        }
+
+        // 最后一行：连同前面的换行一起删除，光标落到新的行尾。
+        if (blockStart > 0)
+        {
+            ReplaceRange(blockStart - 1, text.Length, string.Empty);
+            Select(blockStart - 1, blockStart - 1);
+        }
+        else
+        {
+            ReplaceRange(0, text.Length, string.Empty);
+            Select(0, 0);
+        }
+    }
+
+    /// <summary>把光标定位到指定行列并选中命中文本（工作区搜索跳转使用，行列从 1 开始）。</summary>
+    public static void RevealAt(int line, int column, int length)
+    {
+        if (_box is null)
+        {
+            return;
+        }
+
+        // 磁盘文件可能保留 \r\n，而编辑控件内部统一使用 \n，按规范化后的文本计算偏移。
+        var text = CurrentText.Replace("\r\n", "\n").Replace('\r', '\n');
+        var lineStart = 0;
+        var current = 1;
+        while (current < line)
+        {
+            var next = text.IndexOf('\n', lineStart);
+            if (next < 0)
+            {
+                lineStart = text.Length;
+                break;
+            }
+
+            lineStart = next + 1;
+            current++;
+        }
+
+        var lineEnd = text.IndexOf('\n', lineStart);
+        if (lineEnd < 0)
+        {
+            lineEnd = text.Length;
+        }
+
+        var start = Math.Clamp(lineStart + Math.Max(0, column - 1), lineStart, lineEnd);
+        var end = Math.Clamp(start + Math.Max(1, length), start, lineEnd);
+        _box.Document.Selection.SetRange(start, end);
+        _box.Focus(FocusState.Programmatic);
+
+        if (_typewriter)
+        {
+            CenterCaret();
+        }
+        else
+        {
+            var queue = DispatcherQueue.GetForCurrentThread();
+            if (queue is not null)
+            {
+                queue.TryEnqueue(() => ScrollToLine(start));
+            }
+            else
+            {
+                ScrollToLine(start);
+            }
+        }
+
+        ScheduleSelection();
+        ScheduleStatus();
+    }
+
+    /// <summary>格式化光标或选区所在的 Markdown 管道表格（按显示宽度对齐各列）。</summary>
+    public static void FormatTable()
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var (start, end, _) = GetSelection();
+        if (!MarkdownTable.TryFormatSelection(CurrentText, start, end, out var span))
+        {
+            return;
+        }
+
+        ReplaceRange(span.Start, span.End, span.Replacement);
+        Select(span.Start, span.Start + span.Replacement.Length);
+    }
+
+    /// <summary>转换选区（无选区时为光标所在整行）的大小写。</summary>
+    public static void TransformCase(TextCaseMode mode)
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        var text = CurrentText;
+        var (start, end, selected) = GetSelection();
+        if (start == end)
+        {
+            // 无选区：转换光标所在整行，光标保持在同一列。
+            var lineStart = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+            var lineEnd = text.IndexOf('\n', start);
+            if (lineEnd < 0)
+            {
+                lineEnd = text.Length;
+            }
+
+            var line = text[lineStart..lineEnd];
+            var converted = TextCase.Convert(line, mode);
+            if (string.Equals(line, converted, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var column = start - lineStart;
+            ReplaceRange(lineStart, lineEnd, converted);
+            var caret = lineStart + Math.Min(column, converted.Length);
+            Select(caret, caret);
+            return;
+        }
+
+        var replacement = TextCase.Convert(selected, mode);
+        if (string.Equals(selected, replacement, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        ReplaceRange(start, end, replacement);
+        Select(start, start + replacement.Length);
+    }
+
+    /// <summary>Enter 键：列表 / 任务 / 引用行自动续写前缀，空项回车退出。</summary>
+    private static bool TryContinueList()
+    {
+        if (_box is null || _composing)
+        {
+            return false;
+        }
+
+        var (start, end, _) = GetSelection();
+        if (start != end)
+        {
+            return false;
+        }
+
+        var text = CurrentText;
+        var caret = start;
+        var lineStart = caret == 0 ? 0 : text.LastIndexOf('\n', caret - 1) + 1;
+        var lineEnd = text.IndexOf('\n', caret);
+        if (lineEnd < 0)
+        {
+            lineEnd = text.Length;
+        }
+
+        var line = text[lineStart..lineEnd];
+        var continuation = MarkdownEditing.ContinueOnEnter(line, caret - lineStart);
+        if (continuation is null)
+        {
+            return false;
+        }
+
+        if (continuation.Value.ExitList)
+        {
+            ReplaceRange(lineStart, caret, "\n");
+        }
+        else
+        {
+            ReplaceRange(caret, caret, "\n" + continuation.Value.Prefix);
+        }
+
+        return true;
+    }
+
+    private static void OnPaste(object sender, TextControlPasteEventArgs args)
+    {
+        if (_box is null || _composing)
+        {
+            return;
+        }
+
+        try
+        {
+            var content = Clipboard.GetContent();
+            if (content is null)
+            {
+                return;
+            }
+
+            // 纯文本粘贴到选区上：剪贴板是单个 URL 时生成 Markdown 链接，否则按普通文本替换选区。
+            var hasText = content.Contains(StandardDataFormats.Text);
+            var hasRich = content.Contains(StandardDataFormats.Rtf) || content.Contains(StandardDataFormats.Html);
+            if (hasText && !hasRich)
+            {
+                var selection = GetSelection();
+                if (selection.Start < selection.End)
+                {
+                    args.Handled = true;
+                    _ = PasteTextSmartAsync(content, selection);
+                }
+
+                return;
+            }
+
+            // 有富文本时保持默认粘贴，只有纯图片才接管。
+            if (hasText || hasRich)
+            {
+                return;
+            }
+
+            if (!content.Contains(StandardDataFormats.Bitmap))
+            {
+                return;
+            }
+
+            args.Handled = true;
+            _ = PasteImageAsync(content);
+        }
+        catch
+        {
+            // 剪贴板读取失败时交给默认行为。
+        }
+    }
+
+    /// <summary>纯文本粘贴到选区上：单个 URL 时把选中文字变成 Markdown 链接，否则用规范化换行的文本替换选区。</summary>
+    private static async Task PasteTextSmartAsync(DataPackageView content, (int Start, int End, string Text) selection)
+    {
+        try
+        {
+            var pasted = await content.GetTextAsync();
+            if (_box is null || _composing || string.IsNullOrEmpty(pasted))
+            {
+                return;
+            }
+
+            // 异步取文本期间选区可能已经变化，只在选区未变时接管。
+            var current = GetSelection();
+            if (current.Start != selection.Start || current.End != selection.End)
+            {
+                return;
+            }
+
+            if (MarkdownEditing.NormalizePastedUrl(pasted) is { } url)
+            {
+                var label = MarkdownEditing.CollapseLabel(selection.Text);
+                var link = MarkdownEditing.FormatLink(selection.Text, url);
+                ReplaceRange(selection.Start, selection.End, link);
+                // 选中链接文字，方便继续改写标题。
+                Select(selection.Start + 1, selection.Start + 1 + label.Length);
+                return;
+            }
+
+            var normalized = pasted.Replace("\r\n", "\n").Replace('\r', '\n');
+            ReplaceRange(selection.Start, selection.End, normalized);
+        }
+        catch
+        {
+            // 剪贴板文本读取失败时忽略本次粘贴。
+        }
+    }
+
+    private static async Task PasteImageAsync(DataPackageView content)
+    {
+        try
+        {
+            var reference = await content.GetBitmapAsync();
+            using var input = await reference.OpenReadAsync();
+            var decoder = await BitmapDecoder.CreateAsync(input);
+            using var bitmap = await decoder.GetSoftwareBitmapAsync();
+            using var output = new InMemoryRandomAccessStream();
+            var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+            encoder.SetSoftwareBitmap(bitmap);
+            await encoder.FlushAsync();
+
+            var size = (uint)output.Size;
+            if (size == 0 || size > 20 * 1024 * 1024)
+            {
+                return;
+            }
+
+            var bytes = new byte[size];
+            using (var reader = new DataReader(output.GetInputStreamAt(0)))
+            {
+                await reader.LoadAsync(size);
+                reader.ReadBytes(bytes);
+            }
+
+            await DocumentSession.InsertImageBytesAsync(bytes, "pasted-image", ".png");
+        }
+        catch
+        {
+            // 图片解码失败时忽略本次粘贴。
+        }
     }
 
     public static void ToggleWrap(string prefix, string suffix)
@@ -715,8 +1487,40 @@ internal static class EditorBridge
                     _ = DocumentSession.OpenAsync();
                     args.Handled = true;
                     return;
+                case VirtualKey.W:
+                    DocumentSession.CloseTab(DocumentSession.Active.Id);
+                    args.Handled = true;
+                    return;
+                case VirtualKey.Tab:
+                    DocumentSession.CycleTab(shift ? -1 : 1);
+                    args.Handled = true;
+                    return;
+                case VirtualKey.P:
+                    QuickOpenRequested?.Invoke();
+                    args.Handled = true;
+                    return;
+                case VirtualKey.K when shift:
+                    DeleteLines();
+                    args.Handled = true;
+                    return;
                 case VirtualKey.K:
                     PaletteRequested?.Invoke();
+                    args.Handled = true;
+                    return;
+                case VirtualKey.F when shift:
+                    WorkspaceSearchRequested?.Invoke();
+                    args.Handled = true;
+                    return;
+                case VirtualKey.F:
+                    FindRequested?.Invoke(false);
+                    args.Handled = true;
+                    return;
+                case VirtualKey.H:
+                    FindRequested?.Invoke(true);
+                    args.Handled = true;
+                    return;
+                case VirtualKey.D when shift:
+                    DuplicateLines();
                     args.Handled = true;
                     return;
                 case VirtualKey.B:
@@ -727,6 +1531,55 @@ internal static class EditorBridge
                     ToggleWrap("_", "_");
                     args.Handled = true;
                     return;
+                case VirtualKey.Add:
+                case (VirtualKey)187:
+                    PreviewBridge.ZoomIn();
+                    args.Handled = true;
+                    return;
+                case VirtualKey.Subtract:
+                case (VirtualKey)189:
+                    PreviewBridge.ZoomOut();
+                    args.Handled = true;
+                    return;
+                case VirtualKey.Number0:
+                case VirtualKey.NumberPad0:
+                    PreviewBridge.ResetZoom();
+                    args.Handled = true;
+                    return;
+            }
+        }
+
+        if (args.Key == VirtualKey.Tab && !control)
+        {
+            IndentSelection(outdent: shift);
+            args.Handled = true;
+            return;
+        }
+
+        var alt = IsDown(VirtualKey.Menu);
+        if (alt && !control)
+        {
+            if (args.Key == VirtualKey.Up)
+            {
+                MoveLines(-1);
+                args.Handled = true;
+                return;
+            }
+
+            if (args.Key == VirtualKey.Down)
+            {
+                MoveLines(1);
+                args.Handled = true;
+                return;
+            }
+        }
+
+        if (args.Key == VirtualKey.Enter && !control && !shift && !alt)
+        {
+            if (TryContinueList())
+            {
+                args.Handled = true;
+                return;
             }
         }
 
@@ -839,9 +1692,9 @@ internal static class EditorBridge
     {
         var (line, column) = Caret();
         var words = TextStats.CountWords(DocumentSession.Active.Text);
-        var hasSelection = _box is not null && _box.Document.Selection.Length > 0;
+        var selected = _box is not null ? _box.Document.Selection.Length : 0;
 
-        Status = new EditorStatus(words, line, column, hasSelection);
+        Status = new EditorStatus(words, line, column, selected > 0, selected);
         StatusChanged?.Invoke();
     }
 
@@ -869,6 +1722,17 @@ internal static class EditorBridge
         return (line, position - lastBreak);
     }
 
+    /// <summary>
+    /// TOM 的 ClientCoordinates 是内容坐标：不扣外部 ScrollViewer 的滚动偏移，也不含 RichEditBox 的 Padding。
+    /// 格式浮层与竖条和编辑控件同格、从控件左上角起算，这里统一换算到控件坐标。
+    /// </summary>
+    private static (double X, double Y) TomToBox(double x, double y)
+    {
+        var pad = _box is { } box ? box.Padding : default;
+        var viewer = _scrollHooked;
+        return (pad.Left + x - (viewer?.HorizontalOffset ?? 0), pad.Top + y - (viewer?.VerticalOffset ?? 0));
+    }
+
     private static CaretLineInfo ComputeCaretLine()
     {
         if (_box is null)
@@ -885,9 +1749,10 @@ internal static class EditorBridge
         {
             var range = _box.Document.GetRange(start, end);
             range.GetRect(PointOptions.Start | PointOptions.ClientCoordinates, out var rect, out _);
+            var top = TomToBox(rect.X, rect.Y).Y;
             var height = rect.Height > 0 ? rect.Height : Metrics.EditorLineHeight;
-            var visible = _box.ActualHeight > 0 && rect.Y + height > 0 && rect.Y < _box.ActualHeight;
-            return new CaretLineInfo(visible, rect.Y, height);
+            var visible = _box.ActualHeight > 0 && top + height > 0 && top < _box.ActualHeight;
+            return new CaretLineInfo(visible, top, height);
         }
         catch
         {
@@ -912,10 +1777,11 @@ internal static class EditorBridge
         {
             var range = document.GetRange(document.Selection.StartPosition, document.Selection.StartPosition + 1);
             range.GetRect(PointOptions.Start | PointOptions.ClientCoordinates, out var rect, out _);
+            var point = TomToBox(rect.X, rect.Y);
             return new SelectionInfo(
                 true,
-                rect.X + (rect.Width / 2),
-                rect.Y,
+                point.X + (rect.Width / 2),
+                point.Y,
                 _box.ActualWidth,
                 _box.ActualHeight);
         }

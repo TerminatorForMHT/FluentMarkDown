@@ -10,15 +10,25 @@ namespace FluentMarkdown.App;
 
 using FluentMarkdown.App.Theming;
 using FluentMarkdown.App.Hosting;
+using FluentMarkdown.Core;
+
+internal enum PaletteMode
+{
+    Closed,
+    Commands,
+    Files,
+}
 
 internal sealed record PaletteCommand(string Group, string Label, string Hint, string Glyph, Action Execute);
 
 internal sealed record CommandPaletteProps(
     Palette P,
+    PaletteMode Mode,
     IReadOnlyList<PaletteCommand> Commands,
     Action Close);
 
-/// <summary>命令面板：遮罩 + 居上 620px 卡片，输入即过滤，↑↓/Enter/Esc 操作。</summary>
+/// <summary>命令面板 / 快速打开：遮罩 + 居上 620px 卡片，输入即过滤，↑↓/Enter/Esc 操作。
+/// Commands 模式按关键词过滤命令；Files 模式用模糊匹配按名称快速打开文件。</summary>
 internal sealed class CommandPalette : Component<CommandPaletteProps>
 {
     public override Element Render()
@@ -30,6 +40,17 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
 
         var matched = Filter(query);
         var selected = matched.Count == 0 ? 0 : Math.Clamp(index, 0, matched.Count - 1);
+        var isFileMode = Props.Mode == PaletteMode.Files;
+
+        // 切换模式时清空查询，避免把命令关键词带到文件列表里过滤。
+        UseEffect(
+            () =>
+            {
+                setQuery(string.Empty);
+                setIndex(0);
+                setHoverKey(null);
+            },
+            Props.Mode);
 
         void Run(PaletteCommand command)
         {
@@ -75,7 +96,7 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
                 rows.Add(GroupHeader(group, p).WithKey("group:" + group));
             }
 
-            var rowKey = "cmd:" + command.Group + ":" + command.Label;
+            var rowKey = "cmd:" + i + ":" + command.Group + ":" + command.Label;
             rows.Add(ResultRow(
                     command,
                     i == selected,
@@ -89,7 +110,7 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
 
         if (rows.Count == 0)
         {
-            rows.Add(TextBlock("未找到命令，试试「视图」「文件」等关键词")
+            rows.Add(TextBlock(isFileMode ? "没有匹配的文件" : "未找到命令，试试「视图」「文件」等关键词")
                 .FontFamily(Fonts.Text)
                 .FontSize(12)
                 .Foreground(p.TextTertiary)
@@ -105,8 +126,8 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
                                     setQuery(value);
                                     setIndex(0);
                                 })
-                                .PlaceholderText("搜索文件或运行命令")
-                                .AutomationName("命令面板搜索")
+                                .PlaceholderText(isFileMode ? "按名称快速打开文件…" : "搜索文件或运行命令")
+                                .AutomationName(isFileMode ? "快速打开文件搜索" : "命令面板搜索")
                                 .FontSize(14)
                                 .OnKeyDown(OnKeyDown)
                                 .OnMount(box =>
@@ -127,7 +148,7 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
                     Prim.Divider(p, 12),
                     HStack(8,
                             HintText("↑↓", "选择", p),
-                            HintText("Enter", "执行", p),
+                            HintText("Enter", isFileMode ? "打开" : "执行", p),
                             HintText("Esc", "关闭", p))
                         .Padding(left: 14, top: 8, right: 14, bottom: 9)))
             .Width(620)
@@ -153,6 +174,12 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
 
     private List<PaletteCommand> Filter(string query)
     {
+        if (Props.Mode == PaletteMode.Files)
+        {
+            // 文件模式：子序列模糊匹配，连续/词首/靠前命中优先。
+            return FuzzyMatcher.Filter(Props.Commands, command => command.Label, query, 14);
+        }
+
         if (string.IsNullOrWhiteSpace(query))
         {
             return Props.Commands.Take(14).ToList();
@@ -162,7 +189,8 @@ internal sealed class CommandPalette : Component<CommandPaletteProps>
         return Props.Commands
             .Where(command =>
                 command.Label.Contains(needle, StringComparison.OrdinalIgnoreCase) ||
-                command.Group.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                command.Group.Contains(needle, StringComparison.OrdinalIgnoreCase) ||
+                command.Hint.Contains(needle, StringComparison.OrdinalIgnoreCase))
             .Take(14)
             .ToList();
     }

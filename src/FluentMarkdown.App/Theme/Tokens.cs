@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 
@@ -227,7 +228,13 @@ internal static class Metrics
     public const double ContentColumn = 660;
     // 编辑卡片顶部已有 39 px 的格式栏 + 分隔线，正文与卡片顶保持适度留白。
     public const double EditorPaddingTop = 18;
-    public const double EditorPaddingBottom = 140;
+
+    // WinUI RichEditBox 的 Padding 会收缩内部滚动视口：底边距过大时视口会在控件底部上方截断，
+    // 正文下半部分不渲染。底部滚动余量改由末段段后距提供（见 MarkupStyler），这里只保留对称留白。
+    public const double EditorPaddingBottom = 18;
+
+    /// <summary>文末额外滚动余量（px），保证最后一行可滚动到视口中部（打字机模式）。</summary>
+    public const double EditorBottomSpace = 122;
 
     public const double EditorFontSize = 15;
     public const double EditorLineHeight = 29;
@@ -267,12 +274,31 @@ internal static class Glyphs
     public const string Folder = "\uE8B7";
     public const string Refresh = "\uE72C";
     public const string ChevronDown = "\uE70D";
+    public const string ChevronLeft = "\uE76B";
     public const string ChevronRight = "\uE76C";
+    public const string Copy = "\uE8C8";
+    public const string ZoomIn = "\uE8A3";
+    public const string ZoomOut = "\uE71F";
 }
 
-/// <summary>读取并监听系统深浅色设置，使应用默认跟随系统主题。</summary>
+/// <summary>读取系统深浅色与高对比度设置，使应用默认跟随系统主题。</summary>
 internal static class SystemTheme
 {
+    private const uint SpiGetHighContrast = 0x0042;
+    private const uint HcfHighContrastOn = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HighContrastInfo
+    {
+        public uint Size;
+        public uint Flags;
+        public IntPtr DefaultScheme;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SystemParametersInfo(uint action, uint param, ref HighContrastInfo info, uint winIni);
+
     /// <summary>当前系统是否为深色模式（依据系统背景色判断）。</summary>
     public static bool IsDark()
     {
@@ -281,9 +307,22 @@ internal static class SystemTheme
         return (background.R + background.G + background.B) / 3 < 128;
     }
 
-    /// <summary>系统是否开启了高对比度主题。</summary>
+    /// <summary>系统是否开启了高对比度主题（优先 Win32 查询，未打包进程不依赖 WinRT 高对比度事件）。</summary>
     public static bool HighContrastEnabled()
     {
+        try
+        {
+            var info = new HighContrastInfo { Size = (uint)Marshal.SizeOf<HighContrastInfo>() };
+            if (SystemParametersInfo(SpiGetHighContrast, info.Size, ref info, 0))
+            {
+                return (info.Flags & HcfHighContrastOn) != 0;
+            }
+        }
+        catch
+        {
+            // 退回 WinRT 查询。
+        }
+
         try
         {
             return new AccessibilitySettings().HighContrast;

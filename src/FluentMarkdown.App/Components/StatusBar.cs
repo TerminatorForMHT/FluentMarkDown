@@ -57,6 +57,9 @@ internal sealed class StatusBar : Component<StatusBarProps>
             : tab.SavedAt is { } saved ? $"已自动保存 {saved:HH:mm}" : "尚未保存";
         var dotColor = external ? p.Warning : tab.IsDirty ? p.TextTertiary : p.Success;
         var minutes = Math.Max(1, (int)Math.Ceiling(status.Words / 300.0));
+        var usage = status.HasSelection
+            ? $"{status.Words:N0} 字 · 已选 {status.SelectedCharacters:N0}"
+            : $"{status.Words:N0} 字 · {minutes} 分钟";
         var encoding = tab.HadBom ? "UTF-8 BOM · Markdown" : "UTF-8 · Markdown";
 
         // 专注模式下顶部工具栏隐藏，视图切换（编辑 / 分栏 / 预览）常驻状态栏中部，不再依赖顶部悬停浮层。
@@ -100,7 +103,7 @@ internal sealed class StatusBar : Component<StatusBarProps>
                     .Grid(column: 0),
                 focusSwitcher.Grid(column: 1),
                 HStack(14,
-                        Border(TextBlock($"{status.Words:N0} 字 · {minutes} 分钟")
+                        Border(TextBlock(usage)
                                 .FontFamily(Fonts.Text)
                                 .FontSize(10.5)
                                 .Foreground(p.TextTertiary)

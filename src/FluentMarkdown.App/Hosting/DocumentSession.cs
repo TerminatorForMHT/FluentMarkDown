@@ -1,3 +1,4 @@
+using System.Text;
 using FluentMarkdown.Core;
 using Microsoft.UI.Dispatching;
 
@@ -46,10 +47,12 @@ internal sealed class DocumentTab
 /// </summary>
 internal static class DocumentSession
 {
+    private const int MaxRecentFiles = 12;
     private static readonly List<DocumentTab> TabsInternal = [];
+    private static readonly SemaphoreSlim SaveGate = new(1, 1);
+    private static readonly object WriteGate = new();
     private static DispatcherQueueTimer? _autoSaveTimer;
     private static int _untitled;
-    private static bool _saving;
     private static bool _initialized;
     private static bool _forceBoundary;
 
@@ -64,8 +67,15 @@ internal static class DocumentSession
     /// <summary>当前工作区根目录；为空表示未打开工作区。</summary>
     public static string? WorkspacePath { get; private set; }
 
+    /// <summary>最近打开过的外部文件（最新在前，最多 12 条）。</summary>
+    public static IReadOnlyList<string> RecentFiles => SessionStore.Load().RecentFiles;
+
     /// <summary>工作区扫描结果（目录与 Markdown 文件，按树顺序展开）。</summary>
     public static IReadOnlyList<WorkspaceEntry> WorkspaceEntries { get; private set; } = [];
+
+    private static string LocalDataDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "FluentMarkdown");
 
     public static void Initialize()
     {
@@ -82,20 +92,36 @@ internal static class DocumentSession
             ApplyWorkspace(workspace, persist: false);
         }
 
-        if (RestoreSession())
+        if (!RestoreSession())
         {
-            return;
+            var tab = new DocumentTab
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Title = "设计规范.md",
+            };
+
+            tab.Text = tab.SavedText = DocumentDefaults.Sample;
+            TabsInternal.Add(tab);
+            Active = tab;
         }
 
-        var tab = new DocumentTab
-        {
-            Id = Guid.NewGuid().ToString("N"),
-            Title = "设计规范.md",
-        };
+        // 未命名编号接着已恢复的标签继续递增，避免重启后新建同名未命名文档覆盖旧文件。
+        _untitled = TabsInternal
+            .Select(tab => ParseUntitledIndex(tab.Title))
+            .DefaultIfEmpty(0)
+            .Max();
+        TrackRestoredRecent();
+    }
 
-        tab.Text = tab.SavedText = DocumentDefaults.Sample;
-        TabsInternal.Add(tab);
-        Active = tab;
+    /// <summary>把本次恢复的标签写回最近文件历史（活动标签排最前，随后按标签顺序）。</summary>
+    private static void TrackRestoredRecent()
+    {
+        for (var i = TabsInternal.Count - 1; i >= 0; i--)
+        {
+            TrackRecent(TabsInternal[i].Path);
+        }
+
+        TrackRecent(Active.Path);
     }
 
     /// <summary>从上次会话快照恢复标签；没有任何可用文件时返回 false。</summary>
@@ -403,6 +429,24 @@ internal static class DocumentSession
         Persist();
     }
 
+    /// <summary>按标签栏顺序循环切换（delta = +1 下一个，-1 上一个）。</summary>
+    public static void CycleTab(int delta)
+    {
+        if (TabsInternal.Count <= 1)
+        {
+            return;
+        }
+
+        var index = TabsInternal.IndexOf(Active);
+        if (index < 0)
+        {
+            return;
+        }
+
+        var next = ((index + delta) % TabsInternal.Count + TabsInternal.Count) % TabsInternal.Count;
+        Activate(TabsInternal[next].Id);
+    }
+
     public static void NewTab()
     {
         _untitled++;
@@ -431,11 +475,19 @@ internal static class DocumentSession
         }
 
         var wasActive = ReferenceEquals(TabsInternal[index], Active);
+        var tab = TabsInternal[index];
 
-        // 关闭前把未落盘的内容写掉，避免丢稿。
-        if (TabsInternal[index].IsDirty)
+        // 关闭前同步写入未落盘内容，避免异步保存排队时关闭标签丢稿。
+        if (tab.IsDirty && !tab.ExternalChanged)
         {
-            _ = SaveTabAsync(TabsInternal[index]);
+            try
+            {
+                WriteTabNow(tab);
+            }
+            catch
+            {
+                // 写盘失败不阻塞关闭流程。
+            }
         }
 
         TabsInternal.RemoveAt(index);
@@ -456,6 +508,36 @@ internal static class DocumentSession
 
         Changed?.Invoke();
         Persist();
+    }
+
+    /// <summary>关闭除指定标签外的所有标签。</summary>
+    public static void CloseOtherTabs(string keepId)
+    {
+        if (!TabsInternal.Any(item => item.Id == keepId))
+        {
+            return;
+        }
+
+        Activate(keepId);
+        foreach (var other in TabsInternal.Where(item => item.Id != keepId).ToList())
+        {
+            CloseTab(other.Id);
+        }
+    }
+
+    /// <summary>关闭指定标签右侧的所有标签。</summary>
+    public static void CloseTabsToRight(string id)
+    {
+        var index = TabsInternal.FindIndex(item => item.Id == id);
+        if (index < 0 || index >= TabsInternal.Count - 1)
+        {
+            return;
+        }
+
+        foreach (var other in TabsInternal.Skip(index + 1).ToList())
+        {
+            CloseTab(other.Id);
+        }
     }
 
     public static async Task OpenAsync()
@@ -562,6 +644,7 @@ internal static class DocumentSession
             tab.Text = tab.SavedText = text;
             TabsInternal.Add(tab);
             Active = tab;
+            TrackRecent(path);
 
             EditorBridge.Load(text);
             PreviewBridge.Update(text);
@@ -579,12 +662,6 @@ internal static class DocumentSession
 
     private static async Task SaveTabAsync(DocumentTab tab, bool forceDialog = false)
     {
-        if (_saving)
-        {
-            ScheduleAutoSave();
-            return;
-        }
-
         // 文件在外部被改过时暂停自动落盘，等待用户决定重新加载还是保留自己的版本。
         if (!forceDialog && tab.ExternalChanged)
         {
@@ -602,53 +679,445 @@ internal static class DocumentSession
             tab.Path = picked;
             tab.Title = Path.GetFileName(picked);
             tab.HadBom = false;
+            TrackRecent(picked);
             Changed?.Invoke();
         }
-        else if (string.IsNullOrEmpty(tab.Path))
-        {
-            var directory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "FluentMarkdown");
-            tab.Path = Path.Combine(directory, MakeFileName(tab.Title));
-        }
 
-        var snapshot = tab.Text;
-        _saving = true;
+        await SaveGate.WaitAsync();
+        var retry = false;
 
         try
         {
-            var target = tab.Path!;
-            var bom = tab.HadBom;
-            await Task.Run(() => MarkdownFile.Write(target, snapshot, bom));
-
-            tab.SavedText = snapshot;
-            tab.SavedAt = DateTime.Now;
-            try
+            if (forceDialog || !tab.ExternalChanged)
             {
-                tab.DiskStamp = File.Exists(target) ? File.GetLastWriteTimeUtc(target) : null;
-            }
-            catch
-            {
-                tab.DiskStamp = null;
-            }
+                if (string.IsNullOrEmpty(tab.Path))
+                {
+                    var (path, title) = AllocateUntitledFile(tab);
+                    tab.Path = path;
+                    tab.Title = title;
+                    tab.HadBom = false;
+                    Changed?.Invoke();
+                    Persist();
+                }
 
-            tab.ExternalChanged = false;
-            Changed?.Invoke();
-            Persist();
+                var target = tab.Path!;
+                var snapshot = tab.Text;
+                var bom = tab.HadBom;
+                var wrote = false;
+                await Task.Run(() =>
+                {
+                    lock (WriteGate)
+                    {
+                        // 排队期间正文又有更新时放弃旧快照，稍后由自动保存写入最新内容。
+                        if (!string.Equals(tab.Text, snapshot, StringComparison.Ordinal))
+                        {
+                            return;
+                        }
+
+                        MarkdownFile.Write(target, snapshot, bom);
+                        wrote = true;
+                    }
+                });
+
+                if (wrote)
+                {
+                    tab.SavedText = snapshot;
+                    tab.SavedAt = DateTime.Now;
+                    try
+                    {
+                        tab.DiskStamp = File.Exists(target) ? File.GetLastWriteTimeUtc(target) : null;
+                    }
+                    catch
+                    {
+                        tab.DiskStamp = null;
+                    }
+
+                    tab.ExternalChanged = false;
+                    Changed?.Invoke();
+                    Persist();
+                }
+
+                retry = tab.IsDirty;
+            }
         }
         catch
         {
-            // 磁盘写入失败时保持 dirty，下一次键入会再次尝试。
+            // 磁盘写入失败时保持 dirty，下一次键入会再次尝试（不自动重试，避免只读文件死循环）。
         }
         finally
         {
-            _saving = false;
+            SaveGate.Release();
         }
 
-        if (tab.IsDirty)
+        if (retry)
         {
             ScheduleAutoSave();
         }
+    }
+
+    /// <summary>退出前把未落盘的标签同步写盘并立即刷新会话快照。</summary>
+    public static void Flush()
+    {
+        _autoSaveTimer?.Stop();
+
+        if (!_initialized)
+        {
+            SessionStore.Flush();
+            return;
+        }
+
+        foreach (var tab in TabsInternal)
+        {
+            if (!tab.IsDirty || tab.ExternalChanged)
+            {
+                continue;
+            }
+
+            try
+            {
+                WriteTabNow(tab);
+            }
+            catch
+            {
+                // 退出路径上单个文件写入失败不阻塞其它标签。
+            }
+        }
+
+        Persist();
+        SessionStore.Flush();
+    }
+
+    /// <summary>同步写入标签当前正文（关闭标签 / 退出时使用，不与异步保存争抢写锁）。</summary>
+    private static void WriteTabNow(DocumentTab tab)
+    {
+        if (string.IsNullOrEmpty(tab.Path))
+        {
+            var (path, title) = AllocateUntitledFile(tab);
+            tab.Path = path;
+            tab.Title = title;
+            tab.HadBom = false;
+        }
+
+        var target = tab.Path!;
+        string snapshot;
+        lock (WriteGate)
+        {
+            snapshot = tab.Text;
+            MarkdownFile.Write(target, snapshot, tab.HadBom);
+        }
+
+        tab.SavedText = snapshot;
+        tab.SavedAt = DateTime.Now;
+        try
+        {
+            tab.DiskStamp = File.Exists(target) ? File.GetLastWriteTimeUtc(target) : null;
+        }
+        catch
+        {
+            tab.DiskStamp = null;
+        }
+
+        tab.ExternalChanged = false;
+    }
+
+    /// <summary>把外部文件记入最近打开历史（最新在前，去重并截断）；本地未命名文件不记录。</summary>
+    private static void TrackRecent(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || IsAppDataPath(path))
+        {
+            return;
+        }
+
+        var recent = new List<string> { path };
+        foreach (var item in RecentFiles)
+        {
+            if (recent.Count >= MaxRecentFiles)
+            {
+                break;
+            }
+
+            if (!string.Equals(item, path, StringComparison.OrdinalIgnoreCase))
+            {
+                recent.Add(item);
+            }
+        }
+
+        SessionStore.UpdateRecentFiles(recent);
+    }
+
+    private static bool IsAppDataPath(string path)
+    {
+        try
+        {
+            var root = LocalDataDirectory;
+            var rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar)
+                ? root
+                : root + Path.DirectorySeparatorChar;
+            return Path.GetFullPath(path).StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>从「未命名 N」标题解析编号；不是未命名标题时返回 0。</summary>
+    private static int ParseUntitledIndex(string? title)
+    {
+        const string prefix = "未命名 ";
+        if (string.IsNullOrEmpty(title) || !title.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return 0;
+        }
+
+        return int.TryParse(title.AsSpan(prefix.Length), out var index) && index > 0 ? index : 0;
+    }
+
+    /// <summary>为未命名标签分配一个不与磁盘遗留文件或其它标签冲突的本地文件路径。</summary>
+    private static (string Path, string Title) AllocateUntitledFile(DocumentTab tab)
+    {
+        var index = ParseUntitledIndex(tab.Title);
+        if (index <= 0)
+        {
+            index = Math.Max(1, _untitled);
+        }
+
+        while (true)
+        {
+            var title = $"未命名 {index}";
+            var path = Path.Combine(LocalDataDirectory, title + ".md");
+            var usedByTab = TabsInternal.Any(other =>
+                !ReferenceEquals(other, tab) &&
+                string.Equals(other.Path, path, StringComparison.OrdinalIgnoreCase));
+            if (!usedByTab && !File.Exists(path))
+            {
+                _untitled = Math.Max(_untitled, index);
+                return (path, title);
+            }
+
+            index++;
+        }
+    }
+
+    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg",
+    };
+
+    /// <summary>翻转第 index 个任务项的勾选状态，支持编辑器未挂载（仅预览）的视图。</summary>
+    public static void ToggleTask(int index)
+    {
+        var tab = Active;
+        if (tab is null)
+        {
+            return;
+        }
+
+        var toggle = MarkdownTasks.Toggle(tab.Text, index);
+        if (toggle is null)
+        {
+            return;
+        }
+
+        var state = toggle.Value;
+        BeginUndoBoundary();
+        if (EditorBridge.IsAttached)
+        {
+            EditorBridge.ReplaceAt(state.StateIndex, state.StateIndex + 1, state.NewState.ToString());
+            return;
+        }
+
+        var previous = tab.Text;
+        PushHistory(tab, previous);
+        tab.RedoStack.Clear();
+        tab.Text = previous[..state.StateIndex] + state.NewState + previous[(state.StateIndex + 1)..];
+        PreviewBridge.Update(tab.Text);
+        Changed?.Invoke();
+        ScheduleAutoSave();
+    }
+
+    /// <summary>在光标处插入片段（$0 表示插入后的光标落点）；编辑器未挂载时直接改正文。</summary>
+    public static void InsertSnippet(string snippet)
+    {
+        if (string.IsNullOrEmpty(snippet))
+        {
+            return;
+        }
+
+        var tab = Active;
+        if (tab is null)
+        {
+            return;
+        }
+
+        if (EditorBridge.IsAttached)
+        {
+            EditorBridge.InsertSnippet(snippet);
+            return;
+        }
+
+        var marker = snippet.IndexOf("$0", StringComparison.Ordinal);
+        var clean = marker >= 0 ? snippet[..marker] + snippet[(marker + 2)..] : snippet;
+        var caret = Math.Clamp(tab.Caret, 0, tab.Text.Length);
+        BeginUndoBoundary();
+        var previous = tab.Text;
+        PushHistory(tab, previous);
+        tab.RedoStack.Clear();
+        tab.Text = previous[..caret] + clean + previous[caret..];
+        tab.Caret = caret + (marker >= 0 ? marker : clean.Length);
+        PreviewBridge.Update(tab.Text);
+        Changed?.Invoke();
+        ScheduleAutoSave();
+    }
+
+    /// <summary>按扩展名判断是否为可导入的图片文件。</summary>
+    public static bool IsImagePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        return ImageExtensions.Contains(Path.GetExtension(path));
+    }
+
+    /// <summary>通过系统选择器选取图片并导入到文档旁的 assets 目录。</summary>
+    public static async Task InsertImageFromPickerAsync()
+    {
+        var path = await FilePickers.PickImageAsync();
+        if (!string.IsNullOrEmpty(path))
+        {
+            await InsertImageAsync(path);
+        }
+    }
+
+    /// <summary>把外部图片复制到文档同级的 assets 目录并插入相对路径引用。</summary>
+    public static async Task InsertImageAsync(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var bytes = await Task.Run(() => File.ReadAllBytes(sourcePath));
+            var extension = Path.GetExtension(sourcePath);
+            var baseName = Path.GetFileNameWithoutExtension(sourcePath);
+            await InsertImageBytesAsync(bytes, baseName, extension);
+        }
+        catch
+        {
+            // 源文件读取失败时不插入引用。
+        }
+    }
+
+    /// <summary>把图片字节写入文档旁的 assets 目录（重名自动编号）并插入 Markdown 图片引用。</summary>
+    public static async Task InsertImageBytesAsync(byte[] bytes, string baseName, string extension)
+    {
+        if (bytes is null || bytes.Length == 0)
+        {
+            return;
+        }
+
+        var tab = Active;
+        if (tab is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var directory = EnsureDocumentDirectory(tab);
+            var assetsDirectory = Path.Combine(directory, "assets");
+            Directory.CreateDirectory(assetsDirectory);
+            var fileName = MakeUniqueAssetName(assetsDirectory, baseName, extension);
+            var target = Path.Combine(assetsDirectory, fileName);
+            await Task.Run(() => File.WriteAllBytes(target, bytes));
+
+            var alt = CleanAltText(baseName);
+            InsertSnippet($"![{alt}](assets/{fileName})");
+        }
+        catch
+        {
+            // 图片写入失败时不插入无效链接。
+        }
+    }
+
+    /// <summary>确保标签已有磁盘路径（未命名文档落到本地应用数据目录），返回所在目录。</summary>
+    private static string EnsureDocumentDirectory(DocumentTab tab)
+    {
+        if (string.IsNullOrEmpty(tab.Path))
+        {
+            var (path, title) = AllocateUntitledFile(tab);
+            tab.Path = path;
+            tab.Title = title;
+            tab.HadBom = false;
+            Persist();
+            Changed?.Invoke();
+        }
+
+        return Path.GetDirectoryName(tab.Path!) ?? LocalDataDirectory;
+    }
+
+    private static string MakeUniqueAssetName(string directory, string baseName, string extension)
+    {
+        extension = string.IsNullOrWhiteSpace(extension) ? ".png" : extension.ToLowerInvariant();
+        if (!extension.StartsWith('.'))
+        {
+            extension = "." + extension;
+        }
+
+        var builder = new StringBuilder();
+        foreach (var ch in baseName ?? string.Empty)
+        {
+            if (char.IsLetterOrDigit(ch) || ch == '-' || ch == '_')
+            {
+                builder.Append(ch);
+            }
+            else if (ch == ' ')
+            {
+                builder.Append('-');
+            }
+        }
+
+        var name = builder.ToString().Trim('-', '_');
+        if (name.Length == 0)
+        {
+            name = "image";
+        }
+
+        if (name.Length > 48)
+        {
+            name = name[..48];
+        }
+
+        var candidate = name + extension;
+        var index = 2;
+        while (File.Exists(Path.Combine(directory, candidate)))
+        {
+            candidate = $"{name}-{index}{extension}";
+            index++;
+        }
+
+        return candidate;
+    }
+
+    private static string CleanAltText(string? baseName)
+    {
+        var builder = new StringBuilder();
+        foreach (var ch in baseName ?? string.Empty)
+        {
+            if (ch is '[' or ']' or '\\' or '\n' or '\r')
+            {
+                continue;
+            }
+
+            builder.Append(ch);
+        }
+
+        var text = builder.ToString().Trim();
+        return text.Length == 0 ? "image" : text;
     }
 
     private static void ScheduleAutoSave()
@@ -670,19 +1139,5 @@ internal static class DocumentSession
         _autoSaveTimer.Interval = TimeSpan.FromMilliseconds(800);
         _autoSaveTimer.Stop();
         _autoSaveTimer.Start();
-    }
-
-    private static string MakeFileName(string title)
-    {
-        var name = string.Join(
-            "_",
-            title.Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
-
-        if (!name.EndsWith(".md", StringComparison.OrdinalIgnoreCase))
-        {
-            name += ".md";
-        }
-
-        return name;
     }
 }

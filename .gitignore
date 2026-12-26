@@ -84,6 +84,7 @@ $RECYCLE.BIN/
 # Project-local tooling artifacts (do not commit)
 # ============================================================
 .screenshots/
+.tmp/
 .trae-html-share-packages/
 .trae/
 

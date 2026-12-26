@@ -3,8 +3,9 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Product>Fluent Markdown</Product>
+    <ApplicationIcon>Resources\AppIcon.ico</ApplicationIcon>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>FluentMarkdown.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -23,12 +24,25 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Update="Resources\AppIcon.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Resources\AppIcon.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\FluentMarkdown.Core\FluentMarkdown.Core.csproj" />
   </ItemGroup>
 
   <!-- WinUI 的应用资源索引 (.pri) 默认只复制到 build 输出目录，缺少时发布版会在启动阶段崩溃；在 publish 后补齐。 -->
   <Target Name="CopyPriToPublishDirectory" AfterTargets="Publish" Condition="'$(PublishDir)' != '' and Exists('$(TargetDir)$(TargetName).pri')">
     <Copy SourceFiles="$(TargetDir)$(TargetName).pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- Resources 下的应用图标需随发布目录一起分发（标题栏与关于对话框在发布版里读取它们）。 -->
+  <Target Name="CopyIconResourcesToPublishDirectory" AfterTargets="Publish" Condition="'$(PublishDir)' != ''">
+    <ItemGroup>
+      <IconResourceToPublish Include="Resources\AppIcon.ico;Resources\AppIcon.png" />
+    </ItemGroup>
+    <Copy SourceFiles="@(IconResourceToPublish)" DestinationFolder="$(PublishDir)Resources" SkipUnchangedFiles="true" />
   </Target>
 
 </Project>

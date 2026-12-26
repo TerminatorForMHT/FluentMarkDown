@@ -14,6 +14,11 @@ internal static class MarkupStyler
     /// <summary>上一次着色时段光标所在的行号，用于判断光标移动后是否需要重新着色光标行。</summary>
     public static int LastCursorLine { get; private set; } = -1;
 
+    /// <summary>上一次带着文末滚动余量的末段起始偏移及当时正文长度，用于下次着色时清掉旧余量。</summary>
+    private static RichEditBox? _paddedBox;
+    private static int _paddedStart = -1;
+    private static int _paddedLength = -1;
+
     /// <summary>计算字符偏移所在的行号（从 0 开始）。</summary>
     public static int LineOf(string text, int position)
     {
@@ -32,6 +37,13 @@ internal static class MarkupStyler
 
     public static void Apply(RichEditBox box, Palette palette)
     {
+        if (!ReferenceEquals(_paddedBox, box))
+        {
+            _paddedBox = box;
+            _paddedStart = -1;
+            _paddedLength = -1;
+        }
+
         try
         {
             new Pass(box, palette).Run();
@@ -49,7 +61,6 @@ internal static class MarkupStyler
         private readonly Color _text;
         private readonly Color _markup;
         private readonly Color _accent;
-        private readonly Color _codeBack;
         private readonly Color _secondary;
         private readonly Color _cursorLine;
 
@@ -65,11 +76,12 @@ internal static class MarkupStyler
             _text = Parse(palette.TextPrimary);
             _markup = Parse(palette.Markup);
             _accent = Parse(palette.Accent);
-            _codeBack = Parse(palette.Code);
             _secondary = Parse(palette.TextSecondary);
 
             // RichEdit 的字符背景色不走 alpha 混合：直接写带透明度的颜色会按原色实心绘制，
-            // 所以先在调色板层面把“强调色 5%”叠到编辑区底色上，再以不透明色写入 TOM。
+            // 而且会铺满整行行框（含段后距），实色底在深色下会变成一块块醒目的“小黑块”。
+            // 因此光标行的“强调色 5%”底色先按低透明度叠到编辑区底色上，再以不透明色写入 TOM；
+            // 行内代码不铺背景，仅靠等宽字体与灰色反引号标记区分（见 Inline）。
             var surface = BlendOver(Parse(palette.Panel), Parse(palette.Base));
             _cursorLine = BlendOver(Parse(palette.CursorLine), surface);
         }
@@ -94,6 +106,7 @@ internal static class MarkupStyler
                 Reset(text.Length);
                 ApplyCursorLine(text, selectionStart);
                 LastCursorLine = LineOf(text, selectionStart);
+                ApplyBottomSpace(text);
 
                 var lineStart = 0;
                 var inFence = false;
@@ -132,6 +145,59 @@ internal static class MarkupStyler
 
                 _doc.EndUndoGroup();
             }
+        }
+
+        /// <summary>
+        /// RichEditBox 的 Padding 会收缩内部滚动视口，底边距不能拿来当文末留白，
+        /// 否则正文会在控件底部上方被截断。滚动余量改为写在最后一段的段后距上：
+        /// 每次着色先清掉旧末段（可能因插入/删除而移位）的余量，再给当前末段补上，
+        /// 让最后一行可以滚到视口中部（打字机模式）。
+        /// </summary>
+        private void ApplyBottomSpace(string text)
+        {
+            try
+            {
+                var normal = _doc.GetDefaultParagraphFormat().SpaceAfter;
+                if (normal < 0)
+                {
+                    normal = 0;
+                }
+
+                var lastStart = text.LastIndexOf('\n') + 1;
+                var prevStart = lastStart >= 2 ? text.LastIndexOf('\n', lastStart - 2) + 1 : 0;
+
+                if (_paddedStart >= 0)
+                {
+                    SetSpaceAfter(_paddedStart, normal, text.Length);
+                    var delta = text.Length - _paddedLength;
+                    if (delta != 0)
+                    {
+                        SetSpaceAfter(_paddedStart + delta, normal, text.Length);
+                    }
+                }
+
+                if (prevStart != lastStart)
+                {
+                    SetSpaceAfter(prevStart, normal, text.Length);
+                }
+
+                SetSpaceAfter(lastStart, (float)(Metrics.EditorBottomSpace * 72.0 / 96.0), text.Length);
+                _paddedStart = lastStart;
+                _paddedLength = text.Length;
+            }
+            catch
+            {
+                // 段后距失败不影响正文着色。
+            }
+        }
+
+        private void SetSpaceAfter(int paragraphOffset, float points, int length)
+        {
+            var offset = Math.Clamp(paragraphOffset, 0, length);
+            var range = _doc.GetRange(offset, offset);
+            var format = range.ParagraphFormat;
+            format.SpaceAfter = points;
+            range.ParagraphFormat = format;
         }
 
         private void Reset(int length)
@@ -292,11 +358,12 @@ internal static class MarkupStyler
                     if (close > i)
                     {
                         Marker(offset + i, offset + i + 1);
+                        // 不写 BackgroundColor：RichEdit 的字符背景会铺满整行行框（含段后距），
+                        // 在深色下形成醒目的大色块，行内代码仅靠等宽字体与灰色标记区分。
                         Format(offset + i + 1, offset + close, format =>
                         {
                             format.Name = Fonts.Code;
                             format.Size = _base * 0.92f;
-                            format.BackgroundColor = _codeBack;
                             format.ForegroundColor = _text;
                         });
                         Marker(offset + close, offset + close + 1);

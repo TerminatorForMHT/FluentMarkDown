@@ -39,6 +39,9 @@ internal sealed class SessionState
 
     /// <summary>工作区根目录；为空表示未打开工作区。</summary>
     public string? WorkspacePath { get; set; }
+
+    /// <summary>最近打开过的文件路径（最新在前，最多 12 条）。</summary>
+    public List<string> RecentFiles { get; set; } = [];
 }
 
 /// <summary>把会话快照读写到本地应用数据目录，启动时恢复上次的写作现场。</summary>
@@ -112,6 +115,24 @@ internal static class SessionStore
         var state = Load();
         state.WorkspacePath = workspacePath;
         Save();
+    }
+
+    public static void UpdateRecentFiles(IReadOnlyList<string> recentFiles)
+    {
+        var state = Load();
+        state.RecentFiles = [.. recentFiles];
+        Save();
+    }
+
+    /// <summary>立即把当前快照写盘（退出前调用，跳过写盘节流）。</summary>
+    public static void Flush()
+    {
+        if (_state is null)
+        {
+            return;
+        }
+
+        Write();
     }
 
     private static void Save()

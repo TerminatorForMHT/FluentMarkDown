@@ -115,7 +115,38 @@ internal sealed class Toolbar : Component<ToolbarProps>
             .OnPointerExited((_, _) => onHoverOut())
             .Clickable(() => DocumentSession.Activate(tab.Id))
             .AutomationName($"切换到 {tab.Title}")
-            .WithKey("tab:" + tab.Id);
+            .WithKey("tab:" + tab.Id)
+            .OnMount(fe =>
+            {
+                if (fe is Microsoft.UI.Xaml.UIElement ui)
+                {
+                    // 中键关闭标签，与浏览器习惯一致。
+                    ui.PointerPressed += (_, args) =>
+                    {
+                        if (args.GetCurrentPoint(null).Properties.IsMiddleButtonPressed)
+                        {
+                            args.Handled = true;
+                            DocumentSession.CloseTab(tab.Id);
+                        }
+                    };
+                }
+            });
+
+        var menuItems = new List<MenuFlyoutItemBase>
+        {
+            MenuItem("关闭", () => DocumentSession.CloseTab(tab.Id), Glyphs.Close),
+            MenuItem("关闭其他标签", () => DocumentSession.CloseOtherTabs(tab.Id), Glyphs.Close),
+            MenuItem("关闭右侧标签", () => DocumentSession.CloseTabsToRight(tab.Id), Glyphs.ChevronRight),
+        };
+        if (!string.IsNullOrEmpty(tab.Path))
+        {
+            menuItems.Add(MenuSeparator());
+            menuItems.Add(MenuItem("复制文件路径", () => SystemActions.CopyText(tab.Path), Glyphs.Copy));
+            menuItems.Add(MenuItem("在资源管理器中显示", () => SystemActions.RevealInExplorer(tab.Path), Glyphs.Folder));
+        }
+
+        // 右键标签：关闭系列操作与文件路径相关操作。
+        element = element.WithContextFlyout(MenuItems(menuItems.ToArray()));
 
         // 新标签入场与关闭退场：淡入 + 轻微放大，配合标签条布局过渡。
         return element.PopMotion(160);

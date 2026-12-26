@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using FluentMarkdown.App.Theming;
 using FluentMarkdown.Core;
 
@@ -20,11 +21,45 @@ internal static class PreviewDocument
             body = MarkdownImages.RewriteLocalSources(body, VirtualHostBase, documentDirectory);
         }
 
-        return Template
+        return Compose(body, palette, highContrast, "预览", string.Empty);
+    }
+
+    /// <summary>导出独立 HTML：本地图片改为绝对 file:// 地址，填入标题并套用独立页面样式。</summary>
+    public static string BuildForExport(string markdown, Palette palette, string? documentDirectory, string? title, bool highContrast = false)
+    {
+        var body = MarkdownHtml.ToBody(markdown);
+        if (!string.IsNullOrEmpty(documentDirectory))
+        {
+            try
+            {
+                var root = Path.GetFullPath(documentDirectory);
+                var baseUri = new Uri(root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar);
+                body = MarkdownImages.RewriteLocalSources(body, baseUri.AbsoluteUri, documentDirectory);
+            }
+            catch
+            {
+                // 目录非法时保留原始图片地址。
+            }
+        }
+
+        var safeTitle = WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(title) ? "文档" : title);
+        return Compose(body, palette, highContrast, safeTitle, ExportStyle);
+    }
+
+    private static string Compose(string body, Palette palette, bool highContrast, string encodedTitle, string extraStyle) =>
+        Template
             .Replace("__THEME__", palette.IsDark ? "dark" : "light")
             .Replace("__THEME_STYLE__", BuildThemeStyle(palette, highContrast))
+            .Replace("__EXTRA_STYLE__", extraStyle)
+            .Replace("__TITLE__", encodedTitle)
             .Replace("__BODY__", body);
-    }
+
+    /// <summary>导出页专用覆盖样式：铺满页面底色、取消预览卡片的圆角背板并限制正文宽度。</summary>
+    private const string ExportStyle = """
+html, body { background: var(--bg); }
+body::before { display: none; }
+body { width: auto; max-width: 920px; margin: 0 auto; padding: 40px 48px 90px 48px; }
+""";
 
     /// <summary>
     /// 由当前色板生成预览 CSS token：正文/强调/代码底/分隔线等全部取自主题调色板，
@@ -120,6 +155,7 @@ internal static class PreviewDocument
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src * data: file:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
 __THEME_STYLE__
@@ -158,6 +194,7 @@ h1 { font-size: 30px; line-height: 1.3; font-weight: 600; letter-spacing: -.018e
 h2 { font-size: 19px; line-height: 1.45; font-weight: 600; letter-spacing: -.008em; margin: 38px 0 12px; }
 h3 { font-size: 16px; line-height: 1.5; font-weight: 600; margin: 28px 0 10px; }
 h4, h5, h6 { font-size: 14px; font-weight: 600; margin: 22px 0 8px; }
+h1, h2, h3, h4, h5, h6 { scroll-margin-top: 24px; }
 p { margin: 0 0 1em; }
 strong { font-weight: 600; }
 a { color: var(--accent); text-decoration: none; }
@@ -239,6 +276,18 @@ th { font-size: 12.5px; font-weight: 600; color: var(--secondary); }
 hr { border: 0; border-top: 1px solid var(--divider); margin: 30px 0; }
 img { max-width: 100%; border-radius: 8px; }
 del { color: var(--tertiary); }
+ul.contains-task-list, ol.contains-task-list { list-style: none; padding-left: 4px; }
+li.task-list-item { margin-left: 0; }
+li.task-list-item > input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  vertical-align: -2px;
+  margin: 0 7px 0 0;
+  cursor: pointer;
+}
+li.task-list-item:has(> input[type="checkbox"]:checked) { color: var(--tertiary); }
+__EXTRA_STYLE__
 </style>
 </head>
 <body>
@@ -263,6 +312,18 @@ __BODY__
       var text = code ? code.textContent : '';
       if (window.chrome && window.chrome.webview) {
         window.chrome.webview.postMessage(JSON.stringify({ type: 'copy', text: text }));
+      } else if (navigator.clipboard && navigator.clipboard.writeText) {
+        // 导出页在普通浏览器打开时没有 WebView2 宿主，改用浏览器剪贴板。
+        navigator.clipboard.writeText(text).catch(function () {});
+      } else {
+        var area = document.createElement('textarea');
+        area.value = text;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(area);
       }
       btn.textContent = '已复制';
       setTimeout(function () { btn.textContent = '复制'; }, 1200);
@@ -270,6 +331,34 @@ __BODY__
     header.appendChild(label);
     header.appendChild(btn);
     pre.insertBefore(header, pre.firstChild);
+  });
+})();
+(function () {
+  // 只有宿主内嵌的预览才接管任务勾选与链接跳转；导出页保持静态。
+  var host = window.chrome && window.chrome.webview;
+  if (!host) return;
+  document.querySelectorAll('.contains-task-list input[type="checkbox"]').forEach(function (box, index) {
+    box.removeAttribute('disabled');
+    box.addEventListener('change', function () {
+      host.postMessage(JSON.stringify({ type: 'toggleTask', index: index }));
+    });
+  });
+  document.querySelectorAll('a[href]').forEach(function (anchor) {
+    anchor.addEventListener('click', function (event) {
+      var href = anchor.getAttribute('href') || '';
+      if (!href) return;
+      if (href.charAt(0) === '#') {
+        // 文档内锚点：滚动到对应标题（与目录链接、标题 id 配套）。
+        event.preventDefault();
+        var id = href.slice(1);
+        try { id = decodeURIComponent(id); } catch (e) {}
+        var target = document.getElementById(id) || document.getElementsByName(id)[0];
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      event.preventDefault();
+      host.postMessage(JSON.stringify({ type: 'openLink', href: href }));
+    });
   });
 })();
 var suppressScrollNotifyUntil = 0;

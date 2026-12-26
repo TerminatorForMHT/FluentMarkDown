@@ -35,11 +35,16 @@ internal sealed class TitleBarArea : Component<TitleBarProps>
         // 参考 Windows 设置：搜索框宽度约为窗口宽度的 20%，窄窗口保底 260，宽屏封顶 520。
         var searchWidth = Math.Clamp(Props.WindowWidth * 0.2, 260, 520);
 
-        var brand = TextBlock("Fluent Markdown")
-            .FontFamily(Fonts.Text)
-            .FontSize(14)
-            .SemiBold()
-            .Foreground(p.TextPrimary)
+        var brand = HStack(8,
+                Image(AppInfo.IconPngUri)
+                    .Size(20, 20)
+                    .AccessibilityHidden(),
+                TextBlock("Fluent Markdown")
+                    .FontFamily(Fonts.Text)
+                    .FontSize(14)
+                    .SemiBold()
+                    .Foreground(p.TextPrimary)
+                    .VAlign(VerticalAlignment.Center))
             .VAlign(VerticalAlignment.Center)
             .HAlign(HorizontalAlignment.Left)
             .Margin(left: 16, top: 0, right: 0, bottom: 0)

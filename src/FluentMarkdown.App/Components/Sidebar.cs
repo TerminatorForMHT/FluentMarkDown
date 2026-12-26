@@ -404,7 +404,12 @@ internal sealed class Sidebar : Component<SidebarProps>
             .OnPointerEntered((_, _) => onHoverIn())
             .OnPointerExited((_, _) => onHoverOut())
             .Clickable(() => _ = DocumentSession.OpenPathAsync(fullPath))
-            .AutomationName($"打开 {entry.Name}");
+            .AutomationName($"打开 {entry.Name}")
+            .WithContextFlyout(MenuItems(
+                MenuItem("打开", () => _ = DocumentSession.OpenPathAsync(fullPath), Glyphs.Document),
+                MenuSeparator(),
+                MenuItem("复制路径", () => SystemActions.CopyText(fullPath), Glyphs.Copy),
+                MenuItem("在资源管理器中显示", () => SystemActions.RevealInExplorer(fullPath), Glyphs.Folder)));
 
     private static Element FileItem(
         DocumentTab tab,
@@ -412,8 +417,22 @@ internal sealed class Sidebar : Component<SidebarProps>
         Palette p,
         bool hovered,
         Action onHoverIn,
-        Action onHoverOut) =>
-        Border(Grid(
+        Action onHoverOut)
+    {
+        var menuItems = new List<MenuFlyoutItemBase>
+        {
+            MenuItem("关闭", () => DocumentSession.CloseTab(tab.Id), Glyphs.Close),
+            MenuItem("关闭其他标签", () => DocumentSession.CloseOtherTabs(tab.Id), Glyphs.Close),
+            MenuItem("关闭右侧标签", () => DocumentSession.CloseTabsToRight(tab.Id), Glyphs.ChevronRight),
+        };
+        if (!string.IsNullOrEmpty(tab.Path))
+        {
+            menuItems.Add(MenuSeparator());
+            menuItems.Add(MenuItem("复制文件路径", () => SystemActions.CopyText(tab.Path), Glyphs.Copy));
+            menuItems.Add(MenuItem("在资源管理器中显示", () => SystemActions.RevealInExplorer(tab.Path), Glyphs.Folder));
+        }
+
+        return Border(Grid(
                 columns: [GridSize.Px(4), GridSize.Auto, GridSize.Star(), GridSize.Auto],
                 rows: [GridSize.Star()],
                 Border(Empty())
@@ -443,7 +462,9 @@ internal sealed class Sidebar : Component<SidebarProps>
             .OnPointerEntered((_, _) => onHoverIn())
             .OnPointerExited((_, _) => onHoverOut())
             .Clickable(() => DocumentSession.Activate(tab.Id))
-            .AutomationName($"打开 {tab.Title}");
+            .AutomationName($"打开 {tab.Title}")
+            .WithContextFlyout(MenuItems(menuItems.ToArray()));
+    }
 
     private static Element DirtyDot(Palette p) =>
         Border(Empty())
@@ -454,7 +475,8 @@ internal sealed class Sidebar : Component<SidebarProps>
 
     private static Element OutlineList(Palette p, string? hoverKey, Action<string?> setHoverKey)
     {
-        var headings = Headings(DocumentSession.ActiveText);
+        // 大纲复用 Core 的 TOC 解析：跳过围栏代码块并清洗行内标记，与预览标题保持一致。
+        var headings = MarkdownToc.Parse(DocumentSession.ActiveText).Take(80).ToList();
         var caretLine = EditorBridge.Status.Line - 1;
 
         var items = new List<Element>();
@@ -479,55 +501,34 @@ internal sealed class Sidebar : Component<SidebarProps>
                 }
             }
 
+            var minLevel = headings.Min(item => item.Level);
             for (var i = 0; i < headings.Count; i++)
             {
                 var item = headings[i];
+                var depth = Math.Clamp(item.Level - minLevel, 0, 5);
                 var active = i == activeIndex;
                 var key = "h-" + i;
-                items.Add(Border(TextBlock(item.Text)
+                items.Add(Border(TextBlock(item.Title)
                         .FontFamily(Fonts.Text)
-                        .FontSize(item.Depth == 0 ? 13 : 12.5)
+                        .FontSize(depth == 0 ? 13 : 12.5)
                         .SemiBold()
-                        .Foreground(active ? p.Accent : item.Depth == 0 ? p.TextPrimary : p.TextSecondary)
+                        .Foreground(active ? p.Accent : depth == 0 ? p.TextPrimary : p.TextSecondary)
                         .TextTrimming(TextTrimming.CharacterEllipsis)
                         .VCenter())
                     .Height(32)
                     .CornerRadius(Metrics.Radius)
                     .Background(active || hoverKey == key ? p.Hover : p.Clear)
-                    .Padding(left: 10 + item.Depth * 12, top: 0, right: 8, bottom: 0)
+                    .Padding(left: 10 + depth * 12, top: 0, right: 8, bottom: 0)
                     .Interactive(pressedScale: null, pressedOpacity: 0.85f)
                     .OnPointerEntered((_, _) => setHoverKey(key))
                     .OnPointerExited((_, _) => setHoverKey(null))
                     .Clickable(() => EditorBridge.GoToLine(item.Line))
-                    .AutomationName($"跳转到 {item.Text}")
+                    .AutomationName($"跳转到 {item.Title}")
                     .WithKey(key));
             }
         }
 
         return VStack(0, items.ToArray())
             .Padding(left: 6, top: 0, right: 6, bottom: 8);
-    }
-
-    private static List<(string Text, int Line, int Depth)> Headings(string text)
-    {
-        var result = new List<(string, int, int)>();
-        var lines = text.Replace("\r\n", "\n").Split('\n');
-
-        for (var i = 0; i < lines.Length && result.Count < 60; i++)
-        {
-            var trimmed = lines[i].TrimStart();
-            var hashes = 0;
-            while (hashes < trimmed.Length && hashes < 6 && trimmed[hashes] == '#')
-            {
-                hashes++;
-            }
-
-            if (hashes > 0 && hashes < trimmed.Length && trimmed[hashes] == ' ')
-            {
-                result.Add((trimmed[(hashes + 1)..].Trim(), i, hashes - 1));
-            }
-        }
-
-        return result;
     }
 }

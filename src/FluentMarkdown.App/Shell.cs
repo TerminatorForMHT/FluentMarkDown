@@ -26,6 +26,7 @@ internal sealed class Shell : Component
 {
     // 分栏拖拽的瞬时上下文：Render 时同步最新比例，避免 OnMount 闭包捕获过期值。
     private double _splitRatio = 0.5;
+    private ViewMode _mode = ViewMode.Split;
     private bool _dragging;
     private double _dragTotal;
     private double _dragStartRatio;
@@ -66,13 +67,17 @@ internal sealed class Shell : Component
         var (focus, setFocus) = UseState(false);
         var (focusBar, setFocusBar) = UseState(false);
         var (typewriter, setTypewriter) = UseState(session.Typewriter);
-        var (paletteOpen, dispatchPalette) = UseReducer(false);
+        var (paletteMode, dispatchPalette) = UseReducer(PaletteMode.Closed);
+        var (searchOpen, setSearchOpen) = UseState(false);
         var (splitRatio, setSplitRatio) = UseState(Math.Clamp(session.SplitRatio, 0.26, 0.74));
         var (statsOpen, setStatsOpen) = UseState(false);
         var (conflictOpen, setConflictOpen) = UseState(false);
+        var (findMode, setFindMode) = UseState(FindBarMode.Closed);
+        var (shortcutsOpen, setShortcutsOpen) = UseState(false);
         var (_, bumpSession) = UseReducer(0);
         var (windowWidth, _) = UseWindowSize();
         _splitRatio = splitRatio;
+        _mode = mode;
         var activeTheme = Themes.Resolve(themeId);
         var dark = colorMode == "system" ? systemDark : colorMode == "dark";
         var p = highContrast ? Palette.HighContrast() : dark ? activeTheme.Dark : activeTheme.Light;
@@ -94,6 +99,68 @@ internal sealed class Shell : Component
             setAboutOpen(true);
         }
 
+        void OpenFind(bool replace)
+        {
+            // 预览视图没有挂编辑区，先切到分栏再打开查找/替换。
+            if (_mode == ViewMode.Preview)
+            {
+                setMode(ViewMode.Split);
+            }
+
+            setFindMode(replace ? FindBarMode.Replace : FindBarMode.Find);
+        }
+
+        // 工作区搜索命中跳转：切到分栏（必要时打开文件），等编辑区挂载后定位并选中命中文本。
+        async void OpenHit(SearchHit hit)
+        {
+            try
+            {
+                var openFile = !string.IsNullOrEmpty(hit.Path) && File.Exists(hit.Path);
+                if (openFile)
+                {
+                    if (_mode == ViewMode.Preview)
+                    {
+                        setMode(ViewMode.Split);
+                    }
+
+                    await DocumentSession.OpenPathAsync(hit.Path!);
+                }
+                else if (_mode == ViewMode.Preview)
+                {
+                    setMode(ViewMode.Split);
+                }
+
+                if (!EditorBridge.IsAttached)
+                {
+                    for (var attempt = 0; attempt < 40 && !EditorBridge.IsAttached; attempt++)
+                    {
+                        await Task.Delay(40);
+                    }
+                }
+
+                if (EditorBridge.IsAttached)
+                {
+                    if (openFile)
+                    {
+                        // 等新标签的文本灌入与排版落定再定位选区。
+                        await Task.Delay(60);
+                    }
+
+                    EditorBridge.RevealAt(hit.Line, hit.Column, hit.Length);
+                    return;
+                }
+
+                if (!openFile && DocumentSession.Active is { } tab)
+                {
+                    DocumentSession.UpdateCaret(Math.Clamp(hit.Offset, 0, tab.Text.Length));
+                }
+            }
+            catch
+            {
+                // 跳转失败不影响编辑。
+            }
+        }
+
         // AI 助手只在设置中打开显示开关且配置就绪时才会出现在界面中。
         var aiVisible = aiSettings.IsAssistantVisible;
 
@@ -109,6 +176,23 @@ internal sealed class Shell : Component
         var showEditor = mode != ViewMode.Preview;
         var showPreview = mode != ViewMode.Edit;
         var activeDocumentId = DocumentSession.Active?.Id;
+        var activeTitle = DocumentSession.Active?.Title ?? "Fluent Markdown";
+        var activeDirty = DocumentSession.Active?.IsDirty ?? false;
+
+        // 窗口标题跟随当前标签名称与未保存标记。
+        UseEffect(
+            () =>
+            {
+                if (window?.NativeWindow is { } host)
+                {
+                    host.Title = activeDirty
+                        ? $"● {activeTitle} — Fluent Markdown"
+                        : $"{activeTitle} — Fluent Markdown";
+                }
+            },
+            window,
+            activeTitle,
+            activeDirty);
 
         UseEffect(
             () => SessionStore.UpdateUi(mode.ToString(), splitRatio, aiOpen, typewriter, themeId, colorMode),
@@ -266,22 +350,37 @@ internal sealed class Shell : Component
         UseEffect(
             () =>
             {
-                Action palette = () => dispatchPalette(value => !value);
+                Action palette = () => dispatchPalette(current =>
+                    current == PaletteMode.Commands ? PaletteMode.Closed : PaletteMode.Commands);
+                Action quickOpen = () => dispatchPalette(current =>
+                    current == PaletteMode.Files ? PaletteMode.Closed : PaletteMode.Files);
+                Action search = () =>
+                {
+                    dispatchPalette(_ => PaletteMode.Closed);
+                    setSearchOpen(true);
+                };
                 Action escape = () => setFocus(false);
                 Action changed = () => bumpSession(value => value + 1);
+                Action<bool> find = replace => OpenFind(replace);
                 EditorBridge.PaletteRequested += palette;
+                EditorBridge.QuickOpenRequested += quickOpen;
+                EditorBridge.WorkspaceSearchRequested += search;
                 EditorBridge.Escape += escape;
+                EditorBridge.FindRequested += find;
                 DocumentSession.Changed += changed;
                 return () =>
                 {
                     EditorBridge.PaletteRequested -= palette;
+                    EditorBridge.QuickOpenRequested -= quickOpen;
+                    EditorBridge.WorkspaceSearchRequested -= search;
                     EditorBridge.Escape -= escape;
+                    EditorBridge.FindRequested -= find;
                     DocumentSession.Changed -= changed;
                 };
             },
             Array.Empty<object>());
 
-        // 窗口回到前台时检测磁盘上的外部修改。
+        // 窗口回到前台时检测磁盘上的外部修改；关闭窗口前把未落盘内容同步写盘。
         UseEffect(
             () =>
             {
@@ -290,9 +389,26 @@ internal sealed class Shell : Component
                     return () => { };
                 }
 
+                // 窗口与任务栏图标：显式指定多尺寸 ico，保证未打包运行与安装后一致。
+                try
+                {
+                    if (File.Exists(AppInfo.IconIcoPath))
+                    {
+                        host.AppWindow.SetIcon(AppInfo.IconIcoPath);
+                    }
+                }
+                catch
+                {
+                    // 设置图标失败不影响窗口功能（exe 已内嵌同款图标）。
+                }
+
                 TypedEventHandler<object, Microsoft.UI.Xaml.WindowActivatedEventArgs> activated =
                     (_, _) => DocumentSession.CheckExternalChanges();
                 host.Activated += activated;
+
+                TypedEventHandler<object, Microsoft.UI.Xaml.WindowEventArgs> closed =
+                    (_, _) => DocumentSession.Flush();
+                host.Closed += closed;
                 return () =>
                 {
                     try
@@ -303,12 +419,23 @@ internal sealed class Shell : Component
                     {
                         // 窗口销毁时取消订阅失败可忽略。
                     }
+
+                    try
+                    {
+                        host.Closed -= closed;
+                    }
+                    catch
+                    {
+                        // 窗口销毁时取消订阅失败可忽略。
+                    }
                 };
             },
             window);
 
-        // 跟随系统深浅色：systemDark 持续记录系统当前值，明暗模式为“跟随系统”时由它驱动实际明暗；
-        // 手动固定浅色 / 深色时仍同步记录，切回“跟随系统”立即生效。
+        // 跟随系统深浅色与高对比度：systemDark / highContrast 持续记录系统当前值，
+        // 明暗模式为“跟随系统”时由 systemDark 驱动实际明暗；手动固定浅色 / 深色时仍同步记录，切回“跟随系统”立即生效。
+        // 不订阅 AccessibilitySettings.HighContrastChanged：未打包进程里该事件订阅会抛 COMException (0x80070490)；
+        // 切换高对比度同样会改变系统颜色并触发 UISettings.ColorValuesChanged，由它统一刷新即可。
         UseEffect(
             () =>
             {
@@ -335,41 +462,60 @@ internal sealed class Shell : Component
             },
             Array.Empty<object>());
 
-        // 监听高对比度开关：切换时重新取系统高对比度色板。
-        UseEffect(
-            () =>
-            {
-                var accessibility = new AccessibilitySettings();
-                var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
-                TypedEventHandler<AccessibilitySettings, object> handler = (_, _) =>
-                {
-                    var value = SystemTheme.HighContrastEnabled();
-                    if (dispatcher is not null)
-                        dispatcher.TryEnqueue(
-                            Microsoft.UI.Dispatching.DispatcherQueuePriority.Normal,
-                            () => setHighContrast(value));
-                    else
-                        setHighContrast(value);
-                };
-                accessibility.HighContrastChanged += handler;
-                return () => accessibility.HighContrastChanged -= handler;
-            },
-            Array.Empty<object>());
-
         void OnRootKeyDown(object sender, KeyRoutedEventArgs args)
         {
             var control = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
                 & CoreVirtualKeyStates.Down) != 0;
+            var shift = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+                & CoreVirtualKeyStates.Down) != 0;
 
             if (control && args.Key == VirtualKey.K)
             {
-                dispatchPalette(value => !value);
+                dispatchPalette(current => current == PaletteMode.Commands ? PaletteMode.Closed : PaletteMode.Commands);
+                args.Handled = true;
+                return;
+            }
+
+            if (control && args.Key == VirtualKey.P)
+            {
+                dispatchPalette(current => current == PaletteMode.Files ? PaletteMode.Closed : PaletteMode.Files);
+                args.Handled = true;
+                return;
+            }
+
+            if (control && shift && args.Key == VirtualKey.F)
+            {
+                dispatchPalette(_ => PaletteMode.Closed);
+                setSearchOpen(true);
+                args.Handled = true;
+                return;
+            }
+
+            if (control && !shift && args.Key == VirtualKey.F)
+            {
+                OpenFind(false);
+                args.Handled = true;
+                return;
+            }
+
+            if (control && !shift && args.Key == VirtualKey.H)
+            {
+                OpenFind(true);
+                args.Handled = true;
+                return;
+            }
+
+            if (args.Key == VirtualKey.F1)
+            {
+                setShortcutsOpen(!shortcutsOpen);
                 args.Handled = true;
                 return;
             }
 
             if (control)
             {
+                var overlayOpen = paletteMode != PaletteMode.Closed || searchOpen || settingsOpen || aboutOpen || shortcutsOpen;
+
                 switch (args.Key)
                 {
                     case VirtualKey.Number1:
@@ -382,6 +528,29 @@ internal sealed class Shell : Component
                         return;
                     case VirtualKey.Number3:
                         setMode(ViewMode.Preview);
+                        args.Handled = true;
+                        return;
+                    case VirtualKey.W when !overlayOpen:
+                        DocumentSession.CloseTab(DocumentSession.Active.Id);
+                        args.Handled = true;
+                        return;
+                    case VirtualKey.Tab when !overlayOpen:
+                        DocumentSession.CycleTab(shift ? -1 : 1);
+                        args.Handled = true;
+                        return;
+                    case VirtualKey.Add:
+                    case (VirtualKey)187:
+                        PreviewBridge.ZoomIn();
+                        args.Handled = true;
+                        return;
+                    case VirtualKey.Subtract:
+                    case (VirtualKey)189:
+                        PreviewBridge.ZoomOut();
+                        args.Handled = true;
+                        return;
+                    case VirtualKey.Number0:
+                    case VirtualKey.NumberPad0:
+                        PreviewBridge.ResetZoom();
                         args.Handled = true;
                         return;
                 }
@@ -397,6 +566,23 @@ internal sealed class Shell : Component
                 else if (aboutOpen)
                 {
                     setAboutOpen(false);
+                    args.Handled = true;
+                }
+                else if (shortcutsOpen)
+                {
+                    setShortcutsOpen(false);
+                    args.Handled = true;
+                }
+                else if (searchOpen)
+                {
+                    setSearchOpen(false);
+                    EditorBridge.Focus();
+                    args.Handled = true;
+                }
+                else if (findMode != FindBarMode.Closed)
+                {
+                    setFindMode(FindBarMode.Closed);
+                    EditorBridge.Focus();
                     args.Handled = true;
                 }
                 else if (focus)
@@ -438,7 +624,7 @@ internal sealed class Shell : Component
                     host => _sidebarHost = host))
                 .IsVisible(showSidebar)
                 .Grid(column: 0),
-            EditorCard.Render(p, () => setAiOpen(true), aiVisible, host => _editorHost = host)
+            EditorCard.Render(p, () => setAiOpen(true), aiVisible, findMode, setFindMode, host => _editorHost = host)
                 .IsVisible(showEditor)
                 .Grid(column: 2),
             PreviewCard.Render(p, host => _previewHost = host)
@@ -474,13 +660,16 @@ internal sealed class Shell : Component
                 }
             });
 
-        // 标签条左边界对齐编辑卡片左边界：外边距 + 侧栏 + 卡片间隙（侧栏收起时只剩外边距）。
-        var editorLeft = 12 + (showSidebar ? Metrics.SidebarWidth + Metrics.CardGap : 0);
+        // 标签条左边界对齐首张可见卡片左边界：外边距 + 侧栏 + 侧栏与首卡之间的间隙。
+        // 预览模式下编辑器列收起（间隙列为 0），首卡是预览卡片，不再叠加 CardGap。
+        var firstCardLeft = 12 + (showSidebar
+            ? Metrics.SidebarWidth + (showEditor ? Metrics.CardGap : 0)
+            : 0);
         var titleBarProps = new TitleBarProps(
             p,
             dark,
             windowWidth,
-            () => dispatchPalette(_ => true),
+            () => dispatchPalette(_ => PaletteMode.Commands),
             () => setColorMode(dark ? "light" : "dark"));
         var titleBar = Component<TitleBarArea, TitleBarProps>(titleBarProps);
 
@@ -491,7 +680,7 @@ internal sealed class Shell : Component
             aiVisible,
             aiOpen,
             () => setAiOpen(!aiOpen),
-            editorLeft);
+            firstCardLeft);
 
         var toolbar = Component<Toolbar, ToolbarProps>(toolbarProps)
             .IsVisible(!focus);
@@ -537,23 +726,60 @@ internal sealed class Shell : Component
                 .Grid(row: 0, column: 0));
         }
 
-        if (paletteOpen)
+        if (shortcutsOpen)
         {
+            overlays.Add(ShortcutsOverlay(p, () => setShortcutsOpen(false)).Grid(row: 0, column: 0));
+        }
+
+        if (paletteMode != PaletteMode.Closed)
+        {
+            var paletteCommands = paletteMode == PaletteMode.Files
+                ? BuildFileCommands()
+                : BuildCommands(
+                    p,
+                    mode,
+                    setMode,
+                    aiVisible,
+                    () => setAiOpen(!aiOpen),
+                    () => setColorMode(dark ? "light" : "dark"),
+                    () => setFocus(!focus),
+                    typewriter,
+                    () => setTypewriter(!typewriter),
+                    themeId,
+                    id => setThemeId(Themes.Resolve(id).Id),
+                    OpenSettings,
+                    OpenAbout,
+                    OpenFind,
+                    () => setShortcutsOpen(true),
+                    () => dispatchPalette(_ => PaletteMode.Files),
+                    () =>
+                    {
+                        dispatchPalette(_ => PaletteMode.Closed);
+                        setSearchOpen(true);
+                    });
             overlays.Add(Component<CommandPalette, CommandPaletteProps>(
-                    new CommandPaletteProps(p, BuildCommands(
+                    new CommandPaletteProps(
                         p,
-                        mode,
-                        setMode,
-                        aiVisible,
-                        () => setAiOpen(!aiOpen),
-                        () => setColorMode(dark ? "light" : "dark"),
-                        () => setFocus(!focus),
-                        typewriter,
-                        () => setTypewriter(!typewriter),
-                        themeId,
-                        id => setThemeId(Themes.Resolve(id).Id),
-                        OpenSettings,
-                        OpenAbout), () => dispatchPalette(_ => false)))
+                        paletteMode,
+                        paletteCommands,
+                        () => dispatchPalette(_ => PaletteMode.Closed)))
+                .Grid(row: 0, column: 0));
+        }
+
+        if (searchOpen)
+        {
+            overlays.Add(Component<SearchOverlay, SearchOverlayProps>(
+                    new SearchOverlayProps(
+                        p,
+                        DocumentSession.WorkspacePath ?? string.Empty,
+                        DocumentSession.Active?.Title ?? "当前文档",
+                        DocumentSession.ActiveText,
+                        () =>
+                        {
+                            setSearchOpen(false);
+                            EditorBridge.Focus();
+                        },
+                        OpenHit))
                 .Grid(row: 0, column: 0));
         }
 
@@ -706,6 +932,11 @@ internal sealed class Shell : Component
                     // 拖入文件夹：设为工作区并在侧栏文件树展示其中的 Markdown 文件。
                     DocumentSession.SetWorkspace(folder.Path);
                     break;
+                }
+                else if (item is StorageFile image && DocumentSession.IsImagePath(image.Path))
+                {
+                    // 拖入图片：复制到文档旁 assets 目录并插入引用。
+                    await DocumentSession.InsertImageAsync(image.Path);
                 }
             }
         }
@@ -912,6 +1143,117 @@ internal sealed class Shell : Component
                 .Grid(row: 0, column: 0));
     }
 
+    private static Element ShortcutsOverlay(Palette p, Action onClose)
+    {
+        var groups = new (string Title, (string Label, string Keys)[] Items)[]
+        {
+            ("文件", [
+                ("新建文档", "Ctrl N"),
+                ("打开文件", "Ctrl O"),
+                ("保存 / 另存为", "Ctrl S / Ctrl Shift S"),
+                ("快速打开文件", "Ctrl P"),
+                ("关闭当前标签", "Ctrl W"),
+                ("切换标签", "Ctrl Tab / Ctrl Shift Tab"),
+            ]),
+            ("编辑", [
+                ("命令面板", "Ctrl K"),
+                ("查找 / 替换", "Ctrl F / Ctrl H"),
+                ("搜索工作区", "Ctrl Shift F"),
+                ("撤销 / 重做", "Ctrl Z / Ctrl Y"),
+                ("加粗 / 斜体", "Ctrl B / Ctrl I"),
+                ("列表 / 任务 / 引用续写", "Enter"),
+                ("缩进 / 反缩进", "Tab / Shift Tab"),
+                ("上下移动行", "Alt ↑ / Alt ↓"),
+                ("复制当前行", "Ctrl Shift D"),
+                ("删除当前行", "Ctrl Shift K"),
+            ]),
+            ("视图", [
+                ("编辑 / 分栏 / 预览", "Ctrl 1 / 2 / 3"),
+                ("预览缩放", "Ctrl + / - / 0"),
+                ("快捷键速查", "F1"),
+                ("关闭浮层 / 退出专注", "Esc"),
+            ]),
+        };
+
+        Element Row(string label, string keys) =>
+            Grid(
+                    columns: [GridSize.Star(), GridSize.Auto],
+                    rows: [GridSize.Auto],
+                    TextBlock(label)
+                        .FontFamily(Fonts.Text)
+                        .FontSize(11.5)
+                        .Foreground(p.TextSecondary)
+                        .VCenter()
+                        .Grid(column: 0),
+                    Border(TextBlock(keys)
+                            .FontFamily(Fonts.Code)
+                            .FontSize(10)
+                            .Foreground(p.TextPrimary)
+                            .VCenter())
+                        .CornerRadius(Metrics.Radius)
+                        .Background(p.Hover)
+                        .Padding(left: 7, top: 2, right: 7, bottom: 2)
+                        .Grid(column: 1))
+                .Padding(left: 2, top: 4, right: 2, bottom: 4);
+
+        var sections = new List<Element>();
+        foreach (var (title, items) in groups)
+        {
+            sections.Add(TextBlock(title)
+                .FontFamily(Fonts.Text)
+                .FontSize(10.5)
+                .Foreground(p.TextTertiary)
+                .Margin(left: 2, top: 8, right: 2, bottom: 2));
+            foreach (var (label, keys) in items)
+            {
+                sections.Add(Row(label, keys));
+            }
+        }
+
+        var header = Grid(
+            columns: [GridSize.Star(), GridSize.Auto],
+            rows: [GridSize.Star()],
+            TextBlock("快捷键速查")
+                .FontFamily(Fonts.Display)
+                .FontSize(15)
+                .SemiBold()
+                .Foreground(p.TextPrimary)
+                .VCenter()
+                .Grid(column: 0),
+            Border(Prim.GlyphIcon(Glyphs.Close, p, 9, p.TextTertiary))
+                .Size(24, 24)
+                .CornerRadius(Metrics.Radius)
+                .Background(p.Clear)
+                .Interactive(hoverFill: p.Hover, pressedScale: 0.92f)
+                .Clickable(onClose)
+                .AutomationName("关闭快捷键速查")
+                .Grid(column: 1));
+
+        var card = Border(VStack(6,
+                header,
+                Prim.Divider(p, 0),
+                ScrollView(VStack(2, sections.ToArray())).MaxHeight(420)))
+            .Width(440)
+            .CornerRadius(Metrics.Radius)
+            .Background(Theme.Ref("AcrylicBackgroundFillColorDefaultBrush"))
+            .WithBorder(p.StrongStroke, 1)
+            .Padding(left: 18, top: 14, right: 18, bottom: 14);
+
+        return Grid(
+            columns: [GridSize.Star()],
+            rows: [GridSize.Star()],
+            Border(Empty())
+                .Background(p.Scrim)
+                .Clickable(onClose)
+                .FadeMotion(180)
+                .Grid(row: 0, column: 0),
+            card
+                .HAlign(HorizontalAlignment.Center)
+                .VAlign(VerticalAlignment.Center)
+                .PopMotion(180)
+                .Grid(row: 0, column: 0));
+    }
+
     private static List<PaletteCommand> BuildCommands(
         Palette p,
         ViewMode mode,
@@ -925,15 +1267,27 @@ internal sealed class Shell : Component
         string themeId,
         Action<string> setTheme,
         Action openSettings,
-        Action openAbout)
+        Action openAbout,
+        Action<bool> openFind,
+        Action openShortcuts,
+        Action openQuickOpen,
+        Action openSearch)
     {
+        string ActiveSourceText()
+        {
+            var selected = EditorBridge.SelectedText;
+            return selected.Length > 0 ? selected : DocumentSession.ActiveText;
+        }
+
         var commands = new List<PaletteCommand>
         {
             new("文件", "新建文档", "Ctrl N", Glyphs.Add, DocumentSession.NewTab),
             new("文件", "打开文件…", "Ctrl O", Glyphs.OpenFile, () => _ = DocumentSession.OpenAsync()),
             new("文件", "打开文件夹…", string.Empty, Glyphs.Folder, () => _ = DocumentSession.OpenFolderAsync()),
+            new("文件", "快速打开文件…", "Ctrl P", Glyphs.Search, openQuickOpen),
             new("文件", "保存", "Ctrl S", Glyphs.Document, () => _ = DocumentSession.SaveActiveAsync()),
             new("文件", "另存为…", "Ctrl Shift S", Glyphs.Document, () => _ = DocumentSession.SaveActiveAsync(forceDialog: true)),
+            new("文件", "关闭当前标签", "Ctrl W", Glyphs.Close, () => DocumentSession.CloseTab(DocumentSession.Active.Id)),
             new("文件", "导出 PDF…", string.Empty, Glyphs.Export, () =>
             {
                 // 编辑视图没有挂载预览，先切到分栏再导出。
@@ -948,14 +1302,39 @@ internal sealed class Shell : Component
                 _ = Exporter.ExportHtmlAsync(DocumentSession.ActiveText, p)),
             new("编辑", "撤销", "Ctrl Z", Glyphs.Undo, DocumentSession.Undo),
             new("编辑", "重做", "Ctrl Y", Glyphs.Redo, DocumentSession.Redo),
+            new("编辑", "查找…", "Ctrl F", Glyphs.Search, () => openFind(false)),
+            new("编辑", "替换…", "Ctrl H", Glyphs.Search, () => openFind(true)),
+            new("编辑", "搜索工作区…", "Ctrl Shift F", Glyphs.Search, openSearch),
+            new("编辑", "删除当前行", "Ctrl Shift K", Glyphs.Close, EditorBridge.DeleteLines),
+            new("编辑", "转换为大写", string.Empty, Glyphs.Document, () => EditorBridge.TransformCase(TextCaseMode.Upper)),
+            new("编辑", "转换为小写", string.Empty, Glyphs.Document, () => EditorBridge.TransformCase(TextCaseMode.Lower)),
+            new("编辑", "转换为标题大小写", string.Empty, Glyphs.Document, () => EditorBridge.TransformCase(TextCaseMode.Title)),
             new("编辑", "加粗", "Ctrl B", Glyphs.Document, () => EditorBridge.ToggleWrap("**", "**")),
             new("编辑", "斜体", "Ctrl I", Glyphs.Document, () => EditorBridge.ToggleWrap("_", "_")),
             new("编辑", "行内代码", string.Empty, Glyphs.Document, () => EditorBridge.ToggleWrap("`", "`")),
             new("编辑", "插入链接", string.Empty, Glyphs.Document, EditorBridge.InsertLink),
             new("编辑", "引用块", string.Empty, Glyphs.Document, EditorBridge.ToggleQuote),
+            new("编辑", "设为一级标题", string.Empty, Glyphs.Document, () => EditorBridge.ToggleHeading(1)),
+            new("编辑", "设为二级标题", string.Empty, Glyphs.Document, () => EditorBridge.ToggleHeading(2)),
+            new("编辑", "设为三级标题", string.Empty, Glyphs.Document, () => EditorBridge.ToggleHeading(3)),
+            new("编辑", "插入代码块", string.Empty, Glyphs.Document, () => DocumentSession.InsertSnippet("```\n$0\n```")),
+            new("编辑", "插入表格", string.Empty, Glyphs.Document, () => DocumentSession.InsertSnippet("| 列 1 | 列 2 |\n| --- | --- |\n| 内容 | 内容 |$0")),
+            new("编辑", "插入任务列表", string.Empty, Glyphs.Document, () => DocumentSession.InsertSnippet("- [ ] $0")),
+            new("编辑", "插入图片…", string.Empty, Glyphs.Document, () => _ = DocumentSession.InsertImageFromPickerAsync()),
+            new("编辑", "插入注释", string.Empty, Glyphs.Document, () => DocumentSession.InsertSnippet("<!-- $0 -->")),
+            new("编辑", "插入目录", string.Empty, Glyphs.Document, () =>
+            {
+                var toc = MarkdownToc.Build(DocumentSession.ActiveText);
+                DocumentSession.InsertSnippet(toc.Length > 0 ? toc + "$0" : "<!-- 没有可生成的标题 -->$0");
+            }),
+            new("编辑", "格式化表格", string.Empty, Glyphs.Document, EditorBridge.FormatTable),
+            new("编辑", "复制为 HTML", string.Empty, Glyphs.Copy, () => Exporter.CopyAsHtml(ActiveSourceText())),
+            new("编辑", "复制为纯文本", string.Empty, Glyphs.Copy, () => Exporter.CopyAsPlainText(ActiveSourceText())),
             new("视图", "切换到编辑视图", "Ctrl 1", Glyphs.Document, () => setMode(ViewMode.Edit)),
             new("视图", "切换到分栏视图", "Ctrl 2", Glyphs.Document, () => setMode(ViewMode.Split)),
             new("视图", "切换到预览视图", "Ctrl 3", Glyphs.Document, () => setMode(ViewMode.Preview)),
+            new("视图", "下一个标签", "Ctrl Tab", Glyphs.ChevronRight, () => DocumentSession.CycleTab(1)),
+            new("视图", "上一个标签", "Ctrl Shift Tab", Glyphs.ChevronLeft, () => DocumentSession.CycleTab(-1)),
         };
 
         // AI 相关命令仅在显示开关打开且配置就绪时出现。
@@ -972,8 +1351,12 @@ internal sealed class Shell : Component
             Glyphs.Document,
             toggleTypewriter));
         commands.Add(new PaletteCommand("视图", "预览回到顶部", string.Empty, Glyphs.Document, () => PreviewBridge.ScrollToRatio(0)));
+        commands.Add(new PaletteCommand("视图", "放大预览", "Ctrl +", Glyphs.ZoomIn, PreviewBridge.ZoomIn));
+        commands.Add(new PaletteCommand("视图", "缩小预览", "Ctrl -", Glyphs.ZoomOut, PreviewBridge.ZoomOut));
+        commands.Add(new PaletteCommand("视图", "重置预览缩放", "Ctrl 0", Glyphs.Refresh, PreviewBridge.ResetZoom));
         commands.Add(new PaletteCommand("设置", "打开设置", string.Empty, Glyphs.Settings, openSettings));
         commands.Add(new PaletteCommand("设置", "打开关于", string.Empty, Glyphs.Info, openAbout));
+        commands.Add(new PaletteCommand("设置", "快捷键速查", "F1", Glyphs.Info, openShortcuts));
         commands.Add(new PaletteCommand("设置", "切换明暗主题", string.Empty, Glyphs.Sun, toggleTheme));
 
         if (DocumentSession.WorkspacePath is not null)
@@ -1006,6 +1389,160 @@ internal sealed class Shell : Component
                 active ? "当前" : "切换",
                 Glyphs.Document,
                 () => DocumentSession.Activate(tab.Id)));
+        }
+
+        // 追加最近打开过、当前未打开的磁盘文件，点击即重新打开。
+        var knownLabels = new HashSet<string>(
+            DocumentSession.Tabs.Select(tab => tab.Title),
+            StringComparer.OrdinalIgnoreCase);
+        var openPaths = new HashSet<string>(
+            DocumentSession.Tabs
+                .Where(tab => !string.IsNullOrEmpty(tab.Path))
+                .Select(tab => tab.Path!),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in DocumentSession.RecentFiles)
+        {
+            if (string.IsNullOrWhiteSpace(path) || openPaths.Contains(path) || !File.Exists(path))
+            {
+                continue;
+            }
+
+            var label = Path.GetFileName(path);
+            if (!knownLabels.Add(label))
+            {
+                // 不同目录的同名文件用上级目录名区分，同时避免命令面板行 key 冲突。
+                var parent = Path.GetFileName(Path.GetDirectoryName(path) ?? string.Empty);
+                label = string.IsNullOrEmpty(parent) ? $"{label} · {path}" : $"{label} · {parent}";
+                if (!knownLabels.Add(label))
+                {
+                    continue;
+                }
+            }
+
+            commands.Add(new PaletteCommand(
+                "最近文件",
+                label,
+                "最近打开",
+                Glyphs.Document,
+                () => _ = DocumentSession.OpenPathAsync(path)));
+        }
+
+        return commands;
+    }
+
+    /// <summary>快速打开（Ctrl+P）的文件列表：已打开标签、工作区文件、最近文件，按输入模糊匹配。</summary>
+    private static List<PaletteCommand> BuildFileCommands()
+    {
+        var commands = new List<PaletteCommand>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var active = DocumentSession.Active;
+
+        static string ParentName(string? path) =>
+            Path.GetFileName(Path.GetDirectoryName(path ?? string.Empty) ?? string.Empty);
+
+        string UniqueLabel(string label, string path)
+        {
+            if (usedLabels.Add(label))
+            {
+                return label;
+            }
+
+            var parent = ParentName(path);
+            var qualified = string.IsNullOrEmpty(parent) ? $"{label} · {path}" : $"{label} · {parent}";
+            if (usedLabels.Add(qualified))
+            {
+                return qualified;
+            }
+
+            var suffix = 2;
+            string candidate;
+            do
+            {
+                candidate = $"{qualified} ({suffix++})";
+            }
+            while (!usedLabels.Add(candidate));
+
+            return candidate;
+        }
+
+        foreach (var tab in DocumentSession.Tabs)
+        {
+            string hint;
+            if (ReferenceEquals(tab, active))
+            {
+                hint = "当前";
+            }
+            else if (string.IsNullOrEmpty(tab.Path))
+            {
+                hint = "未保存";
+            }
+            else
+            {
+                var parent = ParentName(tab.Path);
+                hint = string.IsNullOrEmpty(parent) ? "已保存" : parent;
+            }
+
+            if (!string.IsNullOrEmpty(tab.Path))
+            {
+                seenPaths.Add(tab.Path!);
+            }
+
+            var id = tab.Id;
+            var label = UniqueLabel(tab.Title, tab.Path ?? tab.Title);
+            commands.Add(new PaletteCommand(
+                "已打开",
+                label,
+                hint,
+                Glyphs.Document,
+                () => DocumentSession.Activate(id)));
+        }
+
+        var workspace = DocumentSession.WorkspacePath;
+        if (!string.IsNullOrEmpty(workspace))
+        {
+            foreach (var entry in DocumentSession.WorkspaceEntries)
+            {
+                if (entry.IsDirectory)
+                {
+                    continue;
+                }
+
+                var full = Path.Combine(workspace, entry.RelativePath);
+                if (!seenPaths.Add(full))
+                {
+                    continue;
+                }
+
+                var relative = entry.RelativePath.Replace('\\', '/');
+                var parent = Path.GetDirectoryName(entry.RelativePath);
+                var hint = string.IsNullOrEmpty(parent) ? "工作区" : parent.Replace('\\', '/');
+                var label = UniqueLabel(relative, full);
+                commands.Add(new PaletteCommand(
+                    "工作区",
+                    label,
+                    hint,
+                    Glyphs.Folder,
+                    () => _ = DocumentSession.OpenPathAsync(full)));
+            }
+        }
+
+        foreach (var path in DocumentSession.RecentFiles)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !seenPaths.Add(path) || !File.Exists(path))
+            {
+                continue;
+            }
+
+            var target = path;
+            var label = UniqueLabel(Path.GetFileName(path), path);
+            commands.Add(new PaletteCommand(
+                "最近文件",
+                label,
+                "最近",
+                Glyphs.Document,
+                () => _ = DocumentSession.OpenPathAsync(target)));
         }
 
         return commands;
