@@ -745,8 +745,6 @@ internal abstract class FluentFormBase : Form
 {
     protected FluentFormBase()
     {
-        AutoScaleDimensions = new SizeF(96F, 96F);
-        AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -760,6 +758,17 @@ internal abstract class FluentFormBase : Form
         {
             // 取不到图标时使用系统默认图标。
         }
+    }
+
+    /// <summary>
+    /// 必须在派生窗体设置完 ClientSize 与全部控件之后再启用 DPI 自动缩放。
+    /// AutoScale 以启用时刻的窗体布局为基准：若在基类构造函数里提前开启，
+    /// 派生类随后设置的坐标与尺寸不会参与缩放，高 DPI 下点值字体放大而控件框不变，文字会被裁切。
+    /// </summary>
+    protected void EnableDpiScaling()
+    {
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
     }
 
     protected static Label CreateLabel(string text, float size, Color color, Point location, bool bold)
@@ -845,7 +854,7 @@ internal sealed class SetupForm : FluentFormBase
         Controls.Add(_launch);
 
         _info = new Label();
-        _info.Text = "将安装到当前用户目录，无需管理员权限。升级安装会替换同名文件；你的文档与个人设置不会被修改。";
+        _info.Text = "将安装到当前用户目录，无需管理员权限。\n升级安装会替换同名文件；你的文档与个人设置不会被修改。";
         _info.Location = new Point(24, 244);
         _info.Size = new Size(512, 40);
         _info.ForeColor = UiTheme.TextSecondary;
@@ -911,6 +920,7 @@ internal sealed class SetupForm : FluentFormBase
         _worker.RunWorkerCompleted += OnWorkerCompleted;
 
         FormClosing += OnFormClosing;
+        EnableDpiScaling();
     }
 
     private void OnBrowse(object sender, EventArgs e)
@@ -1210,6 +1220,7 @@ internal sealed class UninstallForm : FluentFormBase
         _worker.RunWorkerCompleted += OnWorkerCompleted;
 
         FormClosing += OnFormClosing;
+        EnableDpiScaling();
     }
 
     private void OnPrimaryClick(object sender, EventArgs e)
