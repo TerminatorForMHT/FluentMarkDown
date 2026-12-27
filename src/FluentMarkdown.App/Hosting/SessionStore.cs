@@ -54,6 +54,7 @@ internal static class SessionStore
 
     private static SessionState? _state;
     private static DateTime _lastWrite = DateTime.MinValue;
+    private static Microsoft.UI.Dispatching.DispatcherQueueTimer? _flushTimer;
 
     private static string FilePath
     {
@@ -132,6 +133,7 @@ internal static class SessionStore
             return;
         }
 
+        _flushTimer?.Stop();
         Write();
     }
 
@@ -142,7 +144,7 @@ internal static class SessionStore
             return;
         }
 
-        // 连续变更（如拖拽分栏）时合并为最多每 400ms 一次写盘。
+        // 连续变更（如滚动、拖拽分栏）时合并为最多每 400ms 一次写盘。
         var now = DateTime.UtcNow;
         if ((now - _lastWrite).TotalMilliseconds < 400)
         {
@@ -161,20 +163,23 @@ internal static class SessionStore
             return;
         }
 
-        if (_flushPending)
+        if (_flushTimer is null)
         {
-            return;
+            _flushTimer = queue.CreateTimer();
+            _flushTimer.Interval = TimeSpan.FromMilliseconds(400);
+            _flushTimer.IsRepeating = false;
+            _flushTimer.Tick += (_, _) =>
+            {
+                _flushTimer?.Stop();
+                Write();
+            };
         }
 
-        _flushPending = true;
-        queue.TryEnqueue(() =>
+        if (!_flushTimer.IsRunning)
         {
-            _flushPending = false;
-            Write();
-        });
+            _flushTimer.Start();
+        }
     }
-
-    private static bool _flushPending;
 
     private static void Write()
     {

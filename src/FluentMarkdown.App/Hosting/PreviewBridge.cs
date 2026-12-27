@@ -21,6 +21,8 @@ namespace FluentMarkdown.App.Hosting;
 internal static class PreviewBridge
 {
     private const double PreviewScrollPauseMilliseconds = 1500;
+    /// <summary>编辑→预览滚动同步的最小下发间隔；预览侧用 rAF 在两次下发之间补间，避免逐帧跨进程刷脚本。</summary>
+    private const double PreviewScrollSyncIntervalMilliseconds = 24;
     private const double MinZoom = 0.5;
     private const double MaxZoom = 2.0;
     private const double ZoomStep = 0.1;
@@ -37,6 +39,7 @@ internal static class PreviewBridge
     private static DispatcherQueueTimer? _timer;
     private static DateTime _lastScrollSync = DateTime.MinValue;
     private static DateTime _previewScrolledAt = DateTime.MinValue;
+    private static DispatcherQueueTimer? _scrollSyncTimer;
     private static double _lastRatio;
     private static string? _mappedFolder;
     private static double _zoom = 1.0;
@@ -101,6 +104,7 @@ internal static class PreviewBridge
             _ready = false;
             _mappedFolder = null;
             _clipGeometry = null;
+            _scrollSyncTimer?.Stop();
         };
 
         view.CoreWebView2Initialized += (_, _) => OnInitialized(view);
@@ -125,44 +129,74 @@ internal static class PreviewBridge
         Render();
     }
 
-    /// <summary>编辑侧滚动时记录最新比例并同步给预览；预览侧刚滚动过 1.5s 内暂停同步。</summary>
+    /// <summary>编辑侧滚动时记录最新比例并同步给预览（预览侧缓动跟随）；预览侧刚滚动过 1.5s 内暂停同步。</summary>
     public static void SyncScroll(double ratio)
     {
         _lastRatio = Math.Clamp(ratio, 0.0, 1.0);
-        if (!_ready || _view is null)
+        if (!_ready || _view is null || IsPreviewScrollPaused())
         {
             return;
         }
 
-        if ((DateTime.UtcNow - _previewScrolledAt).TotalMilliseconds < PreviewScrollPauseMilliseconds)
+        var elapsed = (DateTime.UtcNow - _lastScrollSync).TotalMilliseconds;
+        if (elapsed >= PreviewScrollSyncIntervalMilliseconds)
         {
+            _lastScrollSync = DateTime.UtcNow;
+            ScrollToRatio(_lastRatio, animate: true);
             return;
         }
 
-        var now = DateTime.UtcNow;
-        if ((now - _lastScrollSync).TotalMilliseconds < 90)
-        {
-            return;
-        }
-
-        _lastScrollSync = now;
-        ScrollToRatio(_lastRatio);
+        // 节流窗口内跳过的滚动不丢弃：补发一次最新比例，保证停下来时预览停在准确位置。
+        ScheduleTrailingScrollSync((int)Math.Ceiling(PreviewScrollSyncIntervalMilliseconds - elapsed));
     }
 
-    /// <summary>切换文档 / 恢复会话时记录编辑区滚动比例，预览导航完成后滚到同一位置。</summary>
+    private static bool IsPreviewScrollPaused() =>
+        (DateTime.UtcNow - _previewScrolledAt).TotalMilliseconds < PreviewScrollPauseMilliseconds;
+
+    private static void ScheduleTrailingScrollSync(int delayMilliseconds)
+    {
+        var queue = DispatcherQueue.GetForCurrentThread();
+        if (queue is null)
+        {
+            return;
+        }
+
+        if (_scrollSyncTimer is null)
+        {
+            _scrollSyncTimer = queue.CreateTimer();
+            _scrollSyncTimer.IsRepeating = false;
+            _scrollSyncTimer.Tick += (_, _) =>
+            {
+                if (!_ready || _view is null || IsPreviewScrollPaused())
+                {
+                    return;
+                }
+
+                _lastScrollSync = DateTime.UtcNow;
+                ScrollToRatio(_lastRatio, animate: true);
+            };
+        }
+
+        _scrollSyncTimer.Stop();
+        _scrollSyncTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, delayMilliseconds));
+        _scrollSyncTimer.Start();
+    }
+
+    /// <summary>切换文档 / 恢复会话时记录编辑区滚动比例；预览导航完成或切换文档后直接定位，不播放滚动动画。</summary>
     public static void RestoreScroll(double ratio)
     {
         _lastRatio = Math.Clamp(ratio, 0.0, 1.0);
         _previewScrolledAt = DateTime.MinValue;
         _lastScrollSync = DateTime.MinValue;
+        _scrollSyncTimer?.Stop();
         if (_ready && _view is not null)
         {
             ScrollToRatio(_lastRatio);
         }
     }
 
-    /// <summary>立即把预览滚动到指定纵向比例（0=顶部，1=底部）。</summary>
-    public static void ScrollToRatio(double ratio)
+    /// <summary>把预览滚动到指定纵向比例（0=顶部，1=底部）；animate 为 true 时由预览侧缓动跟随。</summary>
+    public static void ScrollToRatio(double ratio, bool animate = false)
     {
         if (!_ready || _view is null)
         {
@@ -170,7 +204,8 @@ internal static class PreviewBridge
         }
 
         var value = Math.Clamp(ratio, 0.0, 1.0).ToString("0.###", CultureInfo.InvariantCulture);
-        _ = SafeExecuteAsync($"window.__syncScroll && window.__syncScroll({value})");
+        var smooth = animate ? "true" : "false";
+        _ = SafeExecuteAsync($"window.__syncScroll && window.__syncScroll({value}, {smooth})");
     }
 
     /// <summary>把当前预览内容打印为 PDF；预览尚未就绪时返回 false。</summary>
@@ -259,13 +294,12 @@ internal static class PreviewBridge
     /// <summary>每次重渲染导航完成后把预览滚回编辑侧当前比例，避免跳到顶部。</summary>
     private static void RestoreScrollAfterNavigation()
     {
-        if (_lastRatio <= 0.0001 || !_ready || _view is null)
+        if (_lastRatio <= 0.0001)
         {
             return;
         }
 
-        var value = _lastRatio.ToString("0.###", CultureInfo.InvariantCulture);
-        _ = SafeExecuteAsync($"window.__syncScroll && window.__syncScroll({value})");
+        ScrollToRatio(_lastRatio);
     }
 
     private static void HandleWebMessage(CoreWebView2WebMessageReceivedEventArgs payload)

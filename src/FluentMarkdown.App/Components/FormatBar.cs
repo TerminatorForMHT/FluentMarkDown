@@ -11,25 +11,36 @@ using FluentMarkdown.App.Theming;
 
 internal sealed record FormatBarProps(Palette P, bool ShowAi, Action OnOpenAi);
 
-/// <summary>选中文字后浮出的迷你格式条，位置跟随选区；不改动选区即可再次操作。
-/// 同时负责绘制光标行左侧 2 px 强调竖条（离开或滚出视口即消失）。</summary>
+internal sealed record CaretLineProps(Palette P);
+
+/// <summary>选中文字后浮出的迷你格式条，位置跟随选区；不改动选区即可再次操作。</summary>
 internal sealed class FormatBarLayer : Component<FormatBarProps>
 {
     public override Element Render()
     {
         var p = Props.P;
         var (info, update) = UseReducer<SelectionInfo>(default);
-        var (caret, setCaret) = UseReducer<CaretLineInfo>(default);
 
         UseEffect(
             () =>
             {
+                var last = default(SelectionInfo);
                 Action onSelection = () =>
                 {
-                    update(_ => EditorBridge.Selection);
-                    setCaret(_ => EditorBridge.CaretLine);
+                    var next = EditorBridge.Selection;
+                    if (next == last)
+                    {
+                        return;
+                    }
+
+                    last = next;
+                    update(_ => next);
                 };
-                Action onEscape = () => update(_ => default);
+                Action onEscape = () =>
+                {
+                    last = default;
+                    update(_ => default);
+                };
 
                 EditorBridge.SelectionSettled += onSelection;
                 EditorBridge.Escape += onEscape;
@@ -42,36 +53,16 @@ internal sealed class FormatBarLayer : Component<FormatBarProps>
             },
             Array.Empty<object>());
 
-        if (!info.HasSelection && !caret.Visible)
+        if (!info.HasSelection)
         {
             return Empty();
-        }
-
-        var layers = new List<Element>();
-
-        if (caret.Visible)
-        {
-            layers.Add(Border(Empty())
-                .Width(2)
-                .Height(Math.Max(16, caret.Height - 4))
-                .CornerRadius(1)
-                .Background(p.Accent)
-                .HAlign(HorizontalAlignment.Left)
-                .VAlign(VerticalAlignment.Top)
-                .Margin(left: 1, top: Math.Max(0, caret.Top + 2))
-                .Grid(row: 0, column: 0));
-        }
-
-        if (info.HasSelection)
-        {
-            layers.Add(FormatBar(info, p));
         }
 
         // 外层铺满编辑内容列（与 RichEditBox 处在同一单元格），坐标系与 RichEditBox 客户区一致。
         return Grid(
                 columns: [GridSize.Star()],
                 rows: [GridSize.Star()],
-                layers.ToArray())
+                FormatBar(info, p))
             .HAlign(HorizontalAlignment.Stretch)
             .VAlign(VerticalAlignment.Stretch);
     }
@@ -179,4 +170,69 @@ internal sealed class FormatBarLayer : Component<FormatBarProps>
             .Height(14)
             .Background(p.Divider)
             .Margin(left: 3, top: 0, right: 3, bottom: 0);
+}
+
+/// <summary>
+/// 光标行左侧 2 px 强调竖条（滚出视口即隐藏）。位置由 EditorBridge.CaretLineChanged 直接驱动：
+/// 只改写 TranslateTransform（合成层属性，不触发布局），滚动时不再经过 Reactor 状态重渲染。
+/// </summary>
+internal sealed class CaretLineLayer : Component<CaretLineProps>
+{
+    private Microsoft.UI.Xaml.FrameworkElement? _bar;
+    private Microsoft.UI.Xaml.Media.TranslateTransform? _transform;
+
+    public override Element Render()
+    {
+        var p = Props.P;
+
+        UseEffect(
+            () =>
+            {
+                EditorBridge.CaretLineChanged += Apply;
+                Apply(EditorBridge.CaretLine);
+                return () => EditorBridge.CaretLineChanged -= Apply;
+            },
+            Array.Empty<object>());
+
+        return Border(Empty())
+            .Width(2)
+            .Height(24)
+            .CornerRadius(1)
+            .Background(p.Accent)
+            .HAlign(HorizontalAlignment.Left)
+            .VAlign(VerticalAlignment.Top)
+            .Margin(left: 1, top: 0)
+            .Grid(row: 0, column: 0)
+            .OnMount(fe =>
+            {
+                _bar = fe;
+                fe.IsHitTestVisible = false;
+                _transform = new Microsoft.UI.Xaml.Media.TranslateTransform();
+                fe.RenderTransform = _transform;
+                Apply(EditorBridge.CaretLine);
+            });
+    }
+
+    private void Apply(CaretLineInfo info)
+    {
+        if (_bar is null || _transform is null)
+        {
+            return;
+        }
+
+        if (!info.Visible)
+        {
+            _bar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var height = Math.Max(16, info.Height - 4);
+        if (Math.Abs(_bar.Height - height) > 0.01)
+        {
+            _bar.Height = height;
+        }
+
+        _transform.Y = Math.Max(0, info.Top + 2);
+        _bar.Visibility = Visibility.Visible;
+    }
 }

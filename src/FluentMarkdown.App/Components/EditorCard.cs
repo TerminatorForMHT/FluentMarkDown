@@ -27,11 +27,12 @@ internal static class EditorCard
     {
         EditorBridge.SetPalette(p);
 
-        // 编辑区、格式条浮层与查找栏同处一个单元格：都横向撑满卡片，坐标系天然一致。
+        // 编辑区、竖条与格式条浮层、查找栏同处一个单元格：都横向撑满卡片，坐标系天然一致。
         var editorArea = Grid(
             columns: [GridSize.Star()],
             rows: [GridSize.Star()],
             MarkdownSurface(p).Grid(row: 0),
+            Component<CaretLineLayer, CaretLineProps>(new CaretLineProps(p)).Grid(row: 0),
             Component<FormatBarLayer, FormatBarProps>(new FormatBarProps(p, showAi, onOpenAi)).Grid(row: 0),
             Component<FindBarLayer, FindBarProps>(new FindBarProps(p, findMode, setFindMode)).Grid(row: 0));
 
@@ -155,6 +156,12 @@ internal static class EditorCard
         // 撤销由 DocumentSession 的文本快照负责，关闭 RichEdit 自带的撤销栈，
         // 避免每次语法着色都向原生撤销栈塞入无意义的格式记录。
         document.UndoLimit = 0;
+
+        // 这里取到的包装对象用完即弃：登记后由 TomObjects 在界面线程空闲时统一释放（见该类说明）。
+        TomObjects.Keep(document);
+        TomObjects.Keep(paragraph);
+        TomObjects.Keep(character);
+        TomObjects.FlushLater();
 
         EditorBridge.Attach(box);
         EditorBridge.HookScrollSync(box);

@@ -1350,7 +1350,7 @@ internal sealed class Shell : Component
             string.Empty,
             Glyphs.Document,
             toggleTypewriter));
-        commands.Add(new PaletteCommand("视图", "预览回到顶部", string.Empty, Glyphs.Document, () => PreviewBridge.ScrollToRatio(0)));
+        commands.Add(new PaletteCommand("视图", "预览回到顶部", string.Empty, Glyphs.Document, () => PreviewBridge.ScrollToRatio(0, animate: true)));
         commands.Add(new PaletteCommand("视图", "放大预览", "Ctrl +", Glyphs.ZoomIn, PreviewBridge.ZoomIn));
         commands.Add(new PaletteCommand("视图", "缩小预览", "Ctrl -", Glyphs.ZoomOut, PreviewBridge.ZoomOut));
         commands.Add(new PaletteCommand("视图", "重置预览缩放", "Ctrl 0", Glyphs.Refresh, PreviewBridge.ResetZoom));

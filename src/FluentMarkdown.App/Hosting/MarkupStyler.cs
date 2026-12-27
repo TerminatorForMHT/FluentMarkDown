@@ -46,12 +46,129 @@ internal static class MarkupStyler
 
         try
         {
-            new Pass(box, palette).Run();
+            new Pass(EditorBridge.Document, palette).Run();
         }
         catch
         {
             // 着色失败不能影响输入本身。
         }
+        finally
+        {
+            // 本遍创建的上千个区间 / 格式对象在这里统一释放，不留到终结器线程与下一遍着色并发（见 TomObjects）。
+            TomObjects.Flush();
+        }
+    }
+
+    /// <summary>
+    /// 仅光标行变化（移动光标、点按、大纲跳转）时只改新旧两行的底色。
+    /// 整篇重新着色实测可达数百毫秒，滚动或点按时会卡住界面，这里把代价降到两次区间格式化。
+    /// </summary>
+    public static void MoveCursorLine(RichEditBox box, Palette palette)
+    {
+        if (!ReferenceEquals(_paddedBox, box))
+        {
+            Apply(box, palette);
+            return;
+        }
+
+        try
+        {
+            var doc = EditorBridge.Document;
+            var selection = EditorBridge.SelectionRange;
+            doc.GetText(TextGetOptions.None, out var raw);
+            var text = EditorBridge.Normalize(raw);
+            if (text.Length == 0 || text.Length > 120_000)
+            {
+                LastCursorLine = -1;
+                return;
+            }
+
+            var selectionStart = selection.StartPosition;
+            var selectionEnd = selection.EndPosition;
+            var nextLine = LineOf(text, selectionStart);
+            if (nextLine == LastCursorLine)
+            {
+                return;
+            }
+
+            var cursorLine = CursorLineColor(palette);
+            var previous = LastCursorLine;
+            var (newStart, newEnd) = LineBounds(text, nextLine);
+            var (oldStart, oldEnd) = previous >= 0 ? LineBounds(text, previous) : (-1, -1);
+
+            doc.BeginUndoGroup();
+            doc.BatchDisplayUpdates();
+            try
+            {
+                if (oldEnd > oldStart)
+                {
+                    SetBackground(oldStart, oldEnd, TextConstants.AutoColor);
+                }
+
+                if (newEnd > newStart)
+                {
+                    SetBackground(newStart, newEnd, cursorLine);
+                }
+
+                LastCursorLine = nextLine;
+            }
+            finally
+            {
+                doc.ApplyDisplayUpdates();
+                try
+                {
+                    selection.SetRange(selectionStart, selectionEnd);
+                }
+                catch
+                {
+                    // 选区在极端情况下可能已越界，忽略即可。
+                }
+
+                doc.EndUndoGroup();
+            }
+        }
+        catch
+        {
+            // 光标行底色失败不影响输入本身。
+        }
+
+        TomObjects.FlushLater();
+    }
+
+    private static (int Start, int End) LineBounds(string text, int lineIndex)
+    {
+        var start = 0;
+        for (var line = 0; line < lineIndex; line++)
+        {
+            var next = text.IndexOf('\n', start);
+            if (next < 0)
+            {
+                return (-1, -1);
+            }
+
+            start = next + 1;
+        }
+
+        var end = text.IndexOf('\n', start);
+        return (start, end < 0 ? text.Length : end);
+    }
+
+    private static void SetBackground(int start, int end, Color color)
+    {
+        var range = EditorBridge.Document.GetRange(start, end);
+        var format = range.CharacterFormat;
+        format.BackgroundColor = color;
+        range.CharacterFormat = format;
+        TomObjects.Keep(range);
+        TomObjects.Keep(format);
+    }
+
+    private static Color CursorLineColor(Palette palette)
+    {
+        // RichEdit 的字符背景色不走 alpha 混合：直接写带透明度的颜色会按原色实心绘制，
+        // 因此光标行的“强调色 5%”底色先叠加到编辑区底色上，再以不透明色写入 TOM。
+        var surface = BlendOver(Parse(palette.Panel), Parse(palette.Base));
+        return BlendOver(Parse(palette.CursorLine), surface);
     }
 
     private sealed class Pass
@@ -64,10 +181,12 @@ internal static class MarkupStyler
         private readonly Color _secondary;
         private readonly Color _cursorLine;
 
-        public Pass(RichEditBox box, Palette palette)
+        public Pass(RichEditTextDocument doc, Palette palette)
         {
-            _doc = box.Document;
-            _base = _doc.GetDefaultCharacterFormat().Size;
+            _doc = doc;
+            var defaultFormat = _doc.GetDefaultCharacterFormat();
+            TomObjects.Keep(defaultFormat);
+            _base = defaultFormat.Size;
             if (_base <= 0)
             {
                 _base = (float)Metrics.EditorFontSize;
@@ -82,8 +201,7 @@ internal static class MarkupStyler
             // 而且会铺满整行行框（含段后距），实色底在深色下会变成一块块醒目的“小黑块”。
             // 因此光标行的“强调色 5%”底色先按低透明度叠到编辑区底色上，再以不透明色写入 TOM；
             // 行内代码不铺背景，仅靠等宽字体与灰色反引号标记区分（见 Inline）。
-            var surface = BlendOver(Parse(palette.Panel), Parse(palette.Base));
-            _cursorLine = BlendOver(Parse(palette.CursorLine), surface);
+            _cursorLine = CursorLineColor(palette);
         }
 
         public void Run()
@@ -96,8 +214,9 @@ internal static class MarkupStyler
                 return;
             }
 
-            var selectionStart = _doc.Selection.StartPosition;
-            var selectionEnd = _doc.Selection.EndPosition;
+            var selection = EditorBridge.SelectionRange;
+            var selectionStart = selection.StartPosition;
+            var selectionEnd = selection.EndPosition;
 
             _doc.BeginUndoGroup();
             _doc.BatchDisplayUpdates();
@@ -136,7 +255,7 @@ internal static class MarkupStyler
                 _doc.ApplyDisplayUpdates();
                 try
                 {
-                    _doc.Selection.SetRange(selectionStart, selectionEnd);
+                    selection.SetRange(selectionStart, selectionEnd);
                 }
                 catch
                 {
@@ -157,7 +276,9 @@ internal static class MarkupStyler
         {
             try
             {
-                var normal = _doc.GetDefaultParagraphFormat().SpaceAfter;
+                var defaultParagraph = _doc.GetDefaultParagraphFormat();
+                TomObjects.Keep(defaultParagraph);
+                var normal = defaultParagraph.SpaceAfter;
                 if (normal < 0)
                 {
                     normal = 0;
@@ -198,6 +319,8 @@ internal static class MarkupStyler
             var format = range.ParagraphFormat;
             format.SpaceAfter = points;
             range.ParagraphFormat = format;
+            TomObjects.Keep(range);
+            TomObjects.Keep(format);
         }
 
         private void Reset(int length)
@@ -458,6 +581,8 @@ internal static class MarkupStyler
             var format = range.CharacterFormat;
             apply(format);
             range.CharacterFormat = format;
+            TomObjects.Keep(range);
+            TomObjects.Keep(format);
         }
     }
 

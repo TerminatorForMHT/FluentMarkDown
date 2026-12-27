@@ -363,17 +363,62 @@ __BODY__
 })();
 var suppressScrollNotifyUntil = 0;
 var lastScrollNotify = 0;
-window.__syncScroll = function (ratio) {
+var syncTarget = null;
+var syncRaf = 0;
+var syncLast = 0;
+function scrollMax() {
+  var doc = document.documentElement;
+  return Math.max(0, doc.scrollHeight - window.innerHeight);
+}
+function stopSmoothSync() {
+  if (syncRaf) {
+    cancelAnimationFrame(syncRaf);
+    syncRaf = 0;
+  }
+  syncTarget = null;
+  syncLast = 0;
+}
+function stepSmoothSync(now) {
+  syncRaf = 0;
+  if (syncTarget === null) return;
+  var targetY = syncTarget * scrollMax();
+  var currentY = window.scrollY || document.documentElement.scrollTop || 0;
+  var delta = targetY - currentY;
+  if (Math.abs(delta) < 0.5) {
+    window.scrollTo(0, targetY);
+    stopSmoothSync();
+    suppressScrollNotifyUntil = Date.now() + 200;
+    return;
+  }
+  var dt = syncLast ? Math.min(64, now - syncLast) : 16;
+  syncLast = now;
+  // 指数缓动（时间常数约 70ms）：帧率波动时手感一致，编辑侧连续滚动时稳定追踪。
+  var nextY = currentY + delta * (1 - Math.exp(-dt / 70));
+  suppressScrollNotifyUntil = Date.now() + 200;
+  window.scrollTo(0, nextY);
+  syncRaf = requestAnimationFrame(stepSmoothSync);
+}
+window.__syncScroll = function (ratio, animate) {
   // 程序化滚动不当作“用户在预览侧滚动”，避免触发暂停同步。
   suppressScrollNotifyUntil = Date.now() + 300;
-  var doc = document.documentElement;
-  var max = Math.max(0, doc.scrollHeight - window.innerHeight);
-  window.scrollTo(0, Math.max(0, Math.min(1, ratio)) * max);
+  var target = Math.max(0, Math.min(1, ratio));
+  if (!animate) {
+    stopSmoothSync();
+    window.scrollTo(0, target * scrollMax());
+    return;
+  }
+  syncTarget = target;
+  if (!syncRaf) {
+    syncLast = 0;
+    syncRaf = requestAnimationFrame(stepSmoothSync);
+  }
 };
 window.addEventListener('scroll', function () {
   if (Date.now() < suppressScrollNotifyUntil) {
     return;
   }
+  // 用户主动滚动（滚轮 / 触控板 / 滚动条）：中止联动动画，把控制权交还用户。
+  stopSmoothSync();
   var now = Date.now();
   if (now - lastScrollNotify < 120) {
     return;
@@ -383,6 +428,13 @@ window.addEventListener('scroll', function () {
     window.chrome.webview.postMessage(JSON.stringify({ type: 'userScroll' }));
   }
 }, { passive: true });
+function interruptSmoothSync() {
+  stopSmoothSync();
+  suppressScrollNotifyUntil = 0;
+}
+window.addEventListener('wheel', interruptSmoothSync, { passive: true });
+window.addEventListener('touchstart', interruptSmoothSync, { passive: true });
+window.addEventListener('pointerdown', interruptSmoothSync, { passive: true, capture: true });
 </script>
 </body>
 </html>
