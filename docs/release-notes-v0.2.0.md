@@ -73,14 +73,14 @@
 - **光标行蓝色侧边竖条错位**：TOM `GetRect` 内容坐标统一按 Padding 与 ScrollViewer 偏移换算，滚动时保持与文字对齐
 - **未打包应用启动抛 `COMException`**：移除对 `AccessibilitySettings.HighContrastChanged` 的事件订阅
 - **安装 / 卸载程序高 DPI 布局异常**：将 `AutoScaleMode.Dpi` 移至窗体 `ClientSize` 与全部控件初始化完成后启用，修复标题副标题被裁切、路径框与说明文字显示不全的问题
-- **刚启动切换编辑样式或主题时随机卡死 / 闪退**：整篇语法着色会创建上千个 TOM 区间 / 格式包装对象，托管包装被 GC 回收时底层 COM 引用在终结器线程上释放，与紧接着的下一遍着色并发访问文本引擎导致崩溃（表现为 `WinUIEdit.dll` / `coreclr.dll` 访问违例或 `0xC0000409`）；现在所有一次性包装对象由 `TomObjects` 统一登记保活，在界面线程空闲时强制 GC 并等待终结器跑完，`Document` / `Selection` 包装改为挂接期间长期持有不再反复创建
+- **刚启动切换编辑样式或主题时随机卡死 / 闪退**：已在 [v0.2.1](release-notes-v0.2.1.md) 修复，详见该版本发布说明
 
 ## 下载
 
 | 文件 | 大小 | SHA-256 |
 | --- | --- | --- |
-| `FluentMarkdown-Setup-0.2.0-win-x64.exe` | 87.7 MB | `8ab5fac137e4386d892b4ba898faf7db362dc866de4fc0b4c49d0ca9cb7f75e2` |
-| `FluentMarkdown-0.2.0-win-x64.zip` | 87.4 MB | `e0b5c6078c4843358fe340e3e9b82bc0304788025973b9ca54a8d2e7aa67238d` |
+| `FluentMarkdown-Setup-0.2.0-win-x64.exe` | 87.7 MB | `c0864d2566d162fb0e832d00e3505fc7e96ee201018501024dfc398a7e3266cb` |
+| `FluentMarkdown-0.2.0-win-x64.zip` | 87.4 MB | `4fda58505547f3107da815b7d04b1ded8a025cb60d3dec70e8d0a2a0adfb49e2` |
 
 - 安装包：双击运行，按向导完成安装；也可使用上文的静默参数部署
 - 便携包：解压后直接运行 `FluentMarkdown.App.exe`
